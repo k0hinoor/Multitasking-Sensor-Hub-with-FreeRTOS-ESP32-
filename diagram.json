@@ -1,0 +1,116 @@
+
+{
+  "version": 1,
+  "author": "Soumya Ranjan Kindal",
+  "editor": "wokwi",
+
+  "parts": [
+    {
+      "type": "board-esp32-devkit-c-v4",
+      "id": "esp",
+      "top": 0,
+      "left": -4.76,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led1",
+      "top": 82.8,
+      "left": 119,
+      "attrs": {
+        "color": "red"
+      }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r1",
+      "top": 138.35,
+      "left": 124.8,
+      "attrs": {
+        "value": "220"
+      }
+    },
+    {
+      "type": "wokwi-mpu6050",
+      "id": "imu1",
+      "top": 22.18,
+      "left": 127.72,
+      "rotate": 270,
+      "attrs": {
+        "accelX": "0.50",
+        "accelY": "-0.25",
+        "accelZ": "0.85",
+        "rotationX": "10",
+        "rotationY": "20",
+        "rotationZ": "45",
+        "temperature": "26"
+      }
+    }
+  ],
+
+  "connections": [
+    [
+      "esp:TX",
+      "$serialMonitor:RX",
+      "",
+      []
+    ],
+    [
+      "esp:RX",
+      "$serialMonitor:TX",
+      "",
+      []
+    ],
+    [
+      "esp:2",
+      "r1:1",
+      "green",
+      ["h0"]
+    ],
+    [
+      "r1:2",
+      "led1:A",
+      "green",
+      ["v0"]
+    ],
+    [
+      "led1:C",
+      "esp:GND.3",
+      "green",
+      ["v0"]
+    ],
+    [
+      "esp:21",
+      "imu1:SDA",
+      "green",
+      ["h0"]
+    ],
+    [
+      "imu1:SCL",
+      "esp:22",
+      "green",
+      ["h0"]
+    ],
+    [
+      "imu1:GND",
+      "esp:GND.3",
+      "black",
+      ["h0"]
+    ],
+    [
+      "imu1:VCC",
+      "esp:3V3",
+      "red",
+      ["h0"]
+    ]
+  ],
+
+  "serialMonitor": {
+    "display": "always",
+    "collapse": false,
+    "convertEol": false,
+    "newline": "lf"
+  },
+
+  "dependencies": {}
+}
