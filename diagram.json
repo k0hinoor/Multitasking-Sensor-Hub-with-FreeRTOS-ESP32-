@@ -3,7 +3,6 @@
   "version": 1,
   "author": "Soumya Ranjan Kindal",
   "editor": "wokwi",
-
   "parts": [
     {
       "type": "board-esp32-devkit-c-v4",
@@ -45,9 +44,19 @@
         "rotationZ": "45",
         "temperature": "26"
       }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn1",
+      "top": 230,
+      "left": 210,
+      "attrs": {
+        "color": "blue",
+        "label": "EVENT",
+        "bounce": "0"
+      }
     }
   ],
-
   "connections": [
     [
       "esp:TX",
@@ -102,15 +111,23 @@
       "esp:3V3",
       "red",
       ["h0"]
+    ],
+    [
+      "btn1:1.l",
+      "esp:18",
+      "green",
+      []
+    ],
+    [
+      "btn1:2.l",
+      "esp:GND.3",
+      "black",
+      []
     ]
   ],
-
   "serialMonitor": {
     "display": "always",
-    "collapse": false,
-    "convertEol": false,
-    "newline": "lf"
+    "collapse": false
   },
-
   "dependencies": {}
 }

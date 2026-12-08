@@ -1,274 +1,200 @@
+# ESP32 Multitasking Sensor Hub — Week 2 Synchronization
 
+![ESP32](https://img.shields.io/badge/MCU-ESP32-blue) ![FreeRTOS](https://img.shields.io/badge/RTOS-FreeRTOS-green) ![Wokwi](https://img.shields.io/badge/Simulator-Wokwi-orange) ![Language](https://img.shields.io/badge/Language-C%2B%2B-informational)
 
-# Multitasking Sensor Hub with FreeRTOS (ESP32)
+A hands-on embedded-systems project built with an **ESP32 DevKit V1**, **FreeRTOS**, and an **MPU6050** sensor. The firmware is developed and tested in the **Wokwi simulator** using the Arduino-ESP32 framework.
 
-## 1. Project Overview
+Week 1 established periodic tasks and timestamp-based timing measurements. In Week 2, the project adds synchronization: queue-based data transfer, mutex protection for shared Serial output, and a GPIO interrupt that signals a task through a binary semaphore.
 
-The Multitasking Sensor Hub is an embedded systems project developed using an ESP32 microcontroller and FreeRTOS.
+## Project overview
 
-The project demonstrates real-time multitasking by executing three independent application tasks with different priorities.
+![Wokwi base circuit: ESP32, MPU6050 and LED](assets/wokwi-base-circuit.png)
 
-An MPU6050 sensor is used to collect accelerometer, gyroscope, and temperature readings. Sensor data is transferred between tasks using FreeRTOS queues.
+The simulation uses an MPU6050 to provide accelerometer, gyroscope, and temperature data. A red LED provides a visual heartbeat, and a pushbutton connected to GPIO18 generates an interrupt-driven event.
 
-The system also demonstrates periodic task scheduling, LED heartbeat control, serial reporting, and timestamp-based execution-period measurements.
+## What this project demonstrates
 
-**Platform:** ESP32 DevKit V1  
-**Development Framework:** Arduino-ESP32  
-**RTOS:** FreeRTOS  
-**Simulation Environment:** Wokwi  
-**Programming Language:** C++
+- FreeRTOS tasks with different priorities and periodic execution.
+- MPU6050 data acquisition over I²C.
+- Queue-based transfer of the latest sensor sample and LED timing data.
+- A mutex protecting multi-part writes to the shared Serial output.
+- A GPIO18 falling-edge interrupt that gives a binary semaphore to a waiting task.
+- Timestamp-based measurement of task execution periods.
+- A controlled comparison of Serial output with and without a mutex.
 
----
+> **Task count:** The firmware creates four application tasks: `SensorRead`, `SerialReport`, `ButtonEvent`, and `LEDHeartbeat`. The Arduino-ESP32 framework also runs its internal `loopTask`; it is not counted as one of these application tasks.
 
-## 2. Project Objectives
+## Hardware and Wokwi connections
 
-- Implement three concurrent FreeRTOS application tasks.
-- Understand task scheduling and priority-based execution.
-- Read sensor data from the MPU6050 using I2C communication.
-- Implement queue-based communication between tasks.
-- Generate a periodic LED heartbeat.
-- Use `vTaskDelayUntil()` for periodic task execution.
-- Measure task execution periods using timestamps.
-- Analyse scheduling behaviour through serial output.
+| Component | Connection | ESP32 pin |
+|---|---|---|
+| MPU6050 | VCC | 3V3 |
+| MPU6050 | GND | GND |
+| MPU6050 | SDA | GPIO21 |
+| MPU6050 | SCL | GPIO22 |
+| Red LED | Anode through 220 Ω resistor | GPIO2 |
+| Red LED | Cathode | GND |
+| Pushbutton | One contact group | GPIO18 |
+| Pushbutton | Opposite contact group | GND |
 
----
+- MPU6050 I²C address: `0x68`
+- I²C clock: `100 kHz`
+- Button input mode: `INPUT_PULLUP`
+- Button active state: LOW; interrupt trigger: `FALLING`
 
-## 3. Hardware Components
+The Wokwi tactile pushbutton has four terminals arranged as two internally connected contact groups. Connect GPIO18 to one group and GND to the opposite group.
 
-| Component | Purpose |
-|---|---|
-| ESP32 DevKit V1 | Main microcontroller |
-| MPU6050 | Accelerometer and gyroscope |
-| Red LED | Visual heartbeat indicator |
-| 220Ω resistor | LED current limiting |
+![Wokwi four-terminal pushbutton component](assets/wokwi-pushbutton-component.png)
 
-All components are simulated using Wokwi.
+## FreeRTOS task architecture
 
----
+| Task | Priority | Timing | Responsibility |
+|---|---:|---|---|
+| `SensorRead` | 3 (highest) | Every 200 ms | Reads the MPU6050 and updates `sensorQueue`. |
+| `SerialReport` | 2 | Every 1000 ms | Receives the latest sensor and LED timing data and prints the report. |
+| `ButtonEvent` | 2 | Event-driven | Waits for the binary semaphore and reports a button event. |
+| `LEDHeartbeat` | 1 (lowest) | Every 500 ms | Toggles GPIO2 and updates `ledTimingQueue`. |
 
-## 4. Pin Configuration
+Larger numerical values represent higher FreeRTOS task priorities. `ButtonEvent` remains blocked while it has no button event to process.
 
-| Component Pin | ESP32 Pin |
-|---|---|
-| MPU6050 VCC | 3V3 |
-| MPU6050 GND | GND |
-| MPU6050 SDA | GPIO21 |
-| MPU6050 SCL | GPIO22 |
-| LED Anode | GPIO2 through 220Ω resistor |
-| LED Cathode | GND |
+```mermaid
+flowchart TB
+    ESP[ESP32 DevKit V1] --> SCH[FreeRTOS scheduler]
+    SCH --> S[SensorRead<br/>Priority 3<br/>200 ms]
+    SCH --> R[SerialReport<br/>Priority 2<br/>1000 ms]
+    SCH --> B[ButtonEvent<br/>Priority 2<br/>Event-driven]
+    SCH --> L[LEDHeartbeat<br/>Priority 1<br/>500 ms]
 
-**MPU6050 I2C Address:** `0x68`
+    MPU[MPU6050] -->|I2C: GPIO21 SDA / GPIO22 SCL| S
+    S -->|xQueueOverwrite| SQ[(sensorQueue)]
+    SQ -->|xQueueReceive| R
 
-**I2C Communication Speed:** 100 kHz
+    L --> LED[LED on GPIO2]
+    L -->|xQueueOverwrite| LQ[(ledTimingQueue)]
+    LQ -->|xQueueReceive| R
 
----
+    BTN[Pushbutton on GPIO18] --> ISR[GPIO falling-edge ISR]
+    ISR -->|xSemaphoreGiveFromISR| SEM[(Binary semaphore)]
+    SEM -->|xSemaphoreTake| B
 
-## 5. FreeRTOS Task Architecture
-
-The firmware consists of three explicitly created application tasks.
-
-### Task 1: Sensor Acquisition
-
-- **Task Name:** SensorRead
-- **Priority:** 3 (Highest)
-- **Target Period:** 200 ms
-- Reads accelerometer, gyroscope, and temperature data.
-- Communicates with the MPU6050 through I2C.
-- Records execution timestamps.
-- Transfers the latest sensor sample to a FreeRTOS queue.
-
-### Task 2: LED Heartbeat
-
-- **Task Name:** LEDHeartbeat
-- **Priority:** 1 (Lowest)
-- **Target Period:** 500 ms
-- Toggles the LED connected to GPIO2.
-- Records execution timestamps.
-- Transfers timing information through a FreeRTOS queue.
-
-### Task 3: Serial Reporting
-
-- **Task Name:** SerialReport
-- **Priority:** 2 (Medium)
-- **Target Period:** 1000 ms
-- Receives the latest sensor data and LED timing information.
-- Converts raw sensor readings into physical units.
-- Displays sensor values and task timing measurements through the Serial Monitor.
-
-**Priority convention:** A higher numerical priority represents a higher scheduling priority in FreeRTOS.
-
-The Arduino framework also maintains its internal `loopTask`; it is not counted among the three application tasks implemented for this assignment.
-
----
-
-## 6. Task Architecture Diagram
-
-```text
-                  ESP32 DEVKIT V1
-                         |
-                  FreeRTOS Scheduler
-                         |
-          +--------------+--------------+
-          |              |              |
-          v              v              v
-      SENSOR TASK     LED TASK     SERIAL TASK
-      Priority 3      Priority 1   Priority 2
-      200 ms          500 ms       1000 ms
-          |              |              ^
-          v              v              |
-       MPU6050         GPIO2 LED         |
-          |              |              |
-          v              v              |
-     SENSOR QUEUE   LED TIMING QUEUE ---+
-          |                             |
-          +-----------------------------+
-                         |
-                         v
-                   SERIAL MONITOR
+    R -->|takes and gives| M[[Serial mutex]]
+    B -->|takes and gives| M
+    M --> MON[Serial Monitor]
 ```
 
-### Data Flow
+## Synchronization primitives
 
-1. The Sensor Acquisition Task reads data from the MPU6050 and updates the Sensor Queue.
-2. The LED Heartbeat Task toggles the LED and updates the LED Timing Queue.
-3. The Serial Reporting Task receives the latest information from both queues.
-4. Sensor values and timing measurements are displayed in the Serial Monitor.
+### 1. Queue — passing sensor data between tasks
 
-Both queues have a capacity of one item. The `xQueueOverwrite()` function keeps the latest available data rather than accumulating an outdated backlog.
+`SensorRead` reads the MPU6050 and writes a `SensorData` structure to `sensorQueue`. `SerialReport` receives the latest sample using `xQueueReceive()`.
 
----
+The sensor queue has a length of one and uses `xQueueOverwrite()`. This deliberately retains the newest reading rather than accumulating older samples while the reporter runs at a slower rate. A second one-item queue, `ledTimingQueue`, passes the latest LED timing information to the reporter.
 
-## 7. Scheduling and Timing
+### 2. Mutex — protecting shared Serial output
 
-The project uses FreeRTOS periodic scheduling to control the execution of all three application tasks.
+Both `SerialReport` and `ButtonEvent` write multi-line messages to the same Serial output. The `serialMutex` ensures that only one task writes its complete message block at a time.
 
-### FreeRTOS Functions Used
+The tasks acquire the mutex with `xSemaphoreTake()` and release it with `xSemaphoreGive()`. The mutex is never taken inside the interrupt service routine. Only the sensor task accesses `Wire` during normal runtime, so this version protects Serial rather than the I²C bus.
 
-| Function | Purpose |
-|---|---|
-| `xTaskCreate()` | Creates individual application tasks |
-| `vTaskDelayUntil()` | Maintains periodic task execution |
-| `xQueueCreate()` | Creates communication queues |
-| `xQueueOverwrite()` | Updates a single-item queue with the latest data |
-| `xQueueReceive()` | Retrieves data from a queue |
+### 3. Binary semaphore — notifying a task from an interrupt
 
-### Timestamp Measurement
+The pushbutton is connected to GPIO18, configured as `INPUT_PULLUP`, and attached to a falling-edge interrupt with `attachInterrupt()`.
 
-Task execution timestamps are measured using:
+The ISR calls `xSemaphoreGiveFromISR()` to signal `buttonSemaphore`. The `ButtonEvent` task waits with `xSemaphoreTake(buttonSemaphore, portMAX_DELAY)` and wakes when the semaphore is given.
+
+The ISR does not print to Serial, take a mutex, or perform blocking work. It only signals the semaphore and requests a context switch if a higher-priority task was woken.
+
+A binary semaphore stores at most one pending signal. Very rapid presses may be coalesced if the task has not consumed the previous signal. The Wokwi button is configured with bounce disabled; a physical button would need debouncing.
+
+## Timing measurements
+
+Task start timestamps are measured with `esp_timer_get_time()`, which returns elapsed time in microseconds. Each periodic task calculates its observed period by subtracting its previous start timestamp from its current one.
+
+| Task | Target period | Observed period |
+|---|---:|---:|
+| Sensor acquisition | 200 ms | 200.00 ms |
+| LED heartbeat | 500 ms | 499.97 ms |
+| Serial reporting | 1000 ms | 1000.00 ms |
+| Button event | Event-driven | Not periodic |
+
+These are observed Wokwi simulation values, not a physical-hardware benchmark or a guarantee of hard real-time timing.
+
+## Wokwi test evidence
+
+### MPU6050 sensor readings
+
+Configured Wokwi values: acceleration X/Y/Z = `0.50 / -0.25 / 0.85 g`, gyroscope X/Y/Z = `10 / 20 / 45 dps`, and temperature = `26 °C`.
+
+![MPU6050 sensor readings](assets/mpu6050-sensor-readings.png)
+
+### Button interrupt and binary semaphore
+
+Pressing the EVENT button triggers the GPIO18 interrupt. The ISR gives the binary semaphore, and the waiting `ButtonEvent` task prints the event message.
+
+![Button interrupt and semaphore output](assets/button-interrupt-semaphore.png)
+
+### Mutex experiment: without protection
+
+For the comparison, the firmware was run with the Serial mutex disabled and short demonstration gaps enabled. The captured output shows button-task text appearing in the middle of the Serial report, demonstrating interleaved writes to a shared output stream.
+
+![Serial output with mutex disabled](assets/mutex-disabled-interleaving.png)
+
+### Mutex experiment: with protection
+
+With the mutex enabled, the reporting task keeps its multi-line output together. The button task waits until the reporting task releases the mutex before writing its event message.
+
+![Serial output with mutex enabled](assets/mutex-enabled-protected-output.png)
+
+## Normal operating configuration
+
+For the final, normal-running firmware, use:
 
 ```cpp
-esp_timer_get_time()
+#define USE_SERIAL_MUTEX 1
+#define SERIAL_INTERLEAVING_DEMO 0
 ```
 
-This function returns elapsed time in microseconds.
+The mutex remains enabled. The artificial delays are disabled. During the mutex comparison only, `SERIAL_INTERLEAVING_DEMO` is enabled to create an observable opportunity for task output to interleave when the mutex is disabled.
 
-The difference between consecutive task-start timestamps is calculated to determine the actual execution period.
+The experiment intentionally holds the mutex across short delays so the waiting behaviour is visible. This is demonstration-only. Production firmware should keep mutex hold times short and should not deliberately delay while holding a mutex.
 
-**Period calculation:**
+## How to run the project
 
-```text
-Actual Period = Current Timestamp - Previous Timestamp
-```
+1. Open the Wokwi ESP32 project.
+2. Keep `sketch.ino` and `diagram.json` in the same project.
+3. Check the MPU6050 connections on GPIO21/GPIO22, LED on GPIO2, and pushbutton on GPIO18/GND.
+4. Open the Serial Monitor at `115200` baud.
+5. Start the simulation and confirm that sensor reports and timing values appear.
+6. Press the EVENT button and confirm that the button event is reported.
+7. For the mutex comparison, enable the demonstration gaps and compare the output with `USE_SERIAL_MUTEX` set to `0` and `1`.
+8. Restore the normal operating configuration shown above after the experiment.
 
-The calculated period is converted from microseconds into milliseconds for display.
+## Key APIs used
 
-### Configured Scheduling Periods
+| API | Purpose |
+|---|---|
+| `xTaskCreate()` | Creates an application task. |
+| `vTaskDelayUntil()` | Maintains periodic task execution. |
+| `xQueueCreate()` | Creates a queue. |
+| `xQueueOverwrite()` | Replaces the item in a one-item queue with the latest data. |
+| `xQueueReceive()` | Receives data from a queue. |
+| `xSemaphoreCreateMutex()` | Creates the Serial mutex. |
+| `xSemaphoreTake()` / `xSemaphoreGive()` | Acquires and releases the mutex or takes the semaphore. |
+| `xSemaphoreCreateBinary()` | Creates the button's binary semaphore. |
+| `xSemaphoreGiveFromISR()` | Signals the semaphore from the GPIO ISR. |
+| `attachInterrupt()` | Attaches the GPIO18 falling-edge interrupt. |
+| `esp_timer_get_time()` | Reads elapsed time in microseconds. |
 
-| Task | Priority | Target Period |
-|---|---:|---:|
-| Sensor Acquisition | 3 | 200 ms |
-| Serial Reporting | 2 | 1000 ms |
-| LED Heartbeat | 1 | 500 ms |
+## Limitations and next steps
 
----
+- The project has been tested in Wokwi; physical ESP32 behaviour and timing still need hardware validation.
+- The Wokwi button has bounce disabled. A physical button needs debouncing.
+- A binary semaphore can coalesce rapid presses. A counting semaphore or queue would be more appropriate if every rapid press must be retained.
+- The current runtime has one I²C reader task. If more tasks access the I²C bus later, protect shared bus access with a mutex.
+- The mutex comparison uses artificial delays for visibility; those delays are disabled in normal operation.
 
-## 8. Simulation Results
+Possible next improvements include stack high-water-mark monitoring, CPU utilisation measurement, watchdog supervision, flash logging, MQTT publishing, and a priority-inversion demonstration.
 
-The project was implemented and tested using the Wokwi ESP32 simulator.
+## Conclusion
 
-### 8.1 MPU6050 Sensor Readings
-
-The following values were configured in the Wokwi MPU6050 simulation.
-
-| Parameter | Configured Value |
-|---|---:|
-| Acceleration X | 0.50 g |
-| Acceleration Y | -0.25 g |
-| Acceleration Z | 0.85 g |
-| Gyroscope X | 10 dps |
-| Gyroscope Y | 20 dps |
-| Gyroscope Z | 45 dps |
-| Temperature | 26°C |
-
-The Serial Monitor successfully displayed the configured sensor values.
-
-### 8.2 Measured Task Periods
-
-The following measurements were obtained from the Wokwi Serial Monitor.
-
-| Task | Target Period | Observed Period |
-|---|---:|---:|
-| Sensor Acquisition | 200 ms | 200.00 ms |
-| LED Heartbeat | 500 ms | 499.97 ms |
-| Serial Reporting | 1000 ms | 1000.00 ms |
-
-The initial LED measurement was approximately 499.48 ms, followed by approximately 499.97 ms in subsequent measurements.
-
-### 8.3 Sample Timing Log
-
-The following excerpt is taken from the actual simulation output:
-
-```text
-[SENSOR] Timestamp: 2438.85 ms | Period: 200.00 ms
-[LED] Timestamp: 2139.85 ms | Period: 499.97 ms
-[SERIAL] Timestamp: 2639.85 ms | Period: 1000.00 ms
-```
-
-The sensor and LED timestamps represent their latest recorded execution times available to the Serial Reporting Task. Their period values are calculated independently within their respective tasks.
-
-The first serial reporting period is displayed as 0 ms because no previous reporting timestamp exists.
-
-These measurements demonstrate periodic execution close to the configured scheduling intervals in the Wokwi simulation.
-
-**Note:** The observed timing values represent simulation results and should not be interpreted as a physical hardware performance benchmark or a guarantee of hard real-time behaviour.
-
----
-
-## 9. Key Concepts Demonstrated
-
-- Real-Time Operating Systems (RTOS)
-- FreeRTOS task creation and management
-- Priority-based task scheduling
-- Concurrent task execution
-- Periodic task scheduling
-- I2C sensor communication
-- Inter-task communication using queues
-- Timestamp-based timing measurements
-- Embedded firmware development
-
----
-
-## 10. Conclusion
-
-The Multitasking Sensor Hub successfully demonstrates FreeRTOS-based multitasking on an ESP32 microcontroller.
-
-Three application tasks independently perform sensor acquisition, LED heartbeat control, and serial reporting.
-
-The MPU6050 provides simulated sensor data through I2C communication, while FreeRTOS queues enable data exchange between the application tasks.
-
-Timestamp-based measurements show that the observed task execution periods closely match their configured scheduling intervals.
-
-The project provides practical experience with task creation, scheduling priorities, periodic execution, and inter-task communication, establishing a foundation for more advanced embedded firmware development.
-
----
-
-## 11. Future Improvements
-
-- Monitor task stack usage using stack high-water marks.
-- Measure CPU utilization.
-- Demonstrate priority inversion and mutex-based correction.
-- Implement watchdog monitoring.
-- Add flash-based sensor data logging.
-- Publish sensor readings using MQTT.
-- Explore additional RTOS synchronization mechanisms.
-
+Week 2 extends the original periodic sensor hub with synchronization between FreeRTOS tasks. The Wokwi tests demonstrate queue-based data transfer, mutex protection of shared Serial output, and interrupt-to-task notification using a binary semaphore. The comparison with and without the mutex makes the effect of unsynchronized shared-resource access visible in the captured Serial output.

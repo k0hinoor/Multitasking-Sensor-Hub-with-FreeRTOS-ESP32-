@@ -6,37 +6,55 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 
-// =================================================
+// ==================================================
 // 1. HARDWARE CONFIGURATION
-// =================================================
+// ==================================================
 
 #define LED_PIN       2
+#define BUTTON_PIN    18
+
 #define MPU_SDA       21
 #define MPU_SCL       22
 #define MPU_ADDRESS   0x68
 
+// MPU6050 registers
 #define WHO_AM_I_REG  0x75
 #define PWR_MGMT_1    0x6B
 #define ACCEL_CONFIG  0x1C
 #define GYRO_CONFIG   0x1B
 #define ACCEL_XOUT_H  0x3B
 
-// Task periods
-#define SENSOR_PERIOD_MS  200
-#define LED_PERIOD_MS     500
-#define SERIAL_PERIOD_MS  1000
-
 // Task priorities
 #define SENSOR_PRIORITY   3
 #define SERIAL_PRIORITY   2
+#define BUTTON_PRIORITY   2
 #define LED_PRIORITY      1
 
-// =================================================
-// 2. DATA STRUCTURES
-// =================================================
+// Task periods
+#define SENSOR_PERIOD_MS  200
+#define SERIAL_PERIOD_MS  1000
+#define LED_PERIOD_MS     500
+
+// ==================================================
+// 2. OPERATING CONFIGURATION
+// ==================================================
+
+// Serial mutex protection enabled
+#define USE_SERIAL_MUTEX 1
+
+// Experimental delays disabled
+#define SERIAL_INTERLEAVING_DEMO 0
+
+#define DEMO_GAP_MS 50
+
+// ==================================================
+// 3. DATA STRUCTURES
+// ==================================================
 
 struct SensorData {
+
   bool valid;
 
   int16_t ax;
@@ -54,26 +72,94 @@ struct SensorData {
 };
 
 struct TaskTiming {
+
   uint64_t timestampUs;
   uint64_t periodUs;
 };
 
-// =================================================
-// 3. GLOBAL OBJECTS
-// =================================================
+// ==================================================
+// 4. GLOBAL FREERTOS OBJECTS
+// ==================================================
 
 QueueHandle_t sensorQueue;
 QueueHandle_t ledTimingQueue;
 
+SemaphoreHandle_t serialMutex;
+SemaphoreHandle_t buttonSemaphore;
+
 bool mpuReady = false;
 
-// =================================================
-// 4. MPU6050 REGISTER FUNCTIONS
-// =================================================
+// ==================================================
+// 5. DEMONSTRATION DELAY
+// ==================================================
+
+void demoGap() {
+
+#if SERIAL_INTERLEAVING_DEMO
+
+  vTaskDelay(pdMS_TO_TICKS(DEMO_GAP_MS));
+
+#endif
+}
+
+// ==================================================
+// 6. SERIAL MUTEX CONTROL
+// ==================================================
+
+bool acquireSerial() {
+
+#if USE_SERIAL_MUTEX
+
+  return xSemaphoreTake(
+    serialMutex,
+    portMAX_DELAY
+  ) == pdTRUE;
+
+#else
+
+  return true;
+
+#endif
+}
+
+void releaseSerial() {
+
+#if USE_SERIAL_MUTEX
+
+  xSemaphoreGive(serialMutex);
+
+#endif
+}
+
+// ==================================================
+// 7. BUTTON INTERRUPT SERVICE ROUTINE
+// ==================================================
+
+void IRAM_ATTR buttonISR() {
+
+  BaseType_t higherPriorityTaskWoken = pdFALSE;
+
+  // Give binary semaphore from ISR
+  xSemaphoreGiveFromISR(
+    buttonSemaphore,
+    &higherPriorityTaskWoken
+  );
+
+  // Request context switch if required
+  if (higherPriorityTaskWoken == pdTRUE) {
+
+    portYIELD_FROM_ISR();
+  }
+}
+
+// ==================================================
+// 8. MPU6050 REGISTER FUNCTIONS
+// ==================================================
 
 bool writeRegister(uint8_t reg, uint8_t value) {
 
   Wire.beginTransmission(MPU_ADDRESS);
+
   Wire.write(reg);
   Wire.write(value);
 
@@ -83,6 +169,7 @@ bool writeRegister(uint8_t reg, uint8_t value) {
 bool readRegister(uint8_t reg, uint8_t &value) {
 
   Wire.beginTransmission(MPU_ADDRESS);
+
   Wire.write(reg);
 
   if (Wire.endTransmission(false) != 0) {
@@ -92,24 +179,26 @@ bool readRegister(uint8_t reg, uint8_t &value) {
   if (Wire.requestFrom(
         (uint8_t)MPU_ADDRESS,
         (uint8_t)1) != 1) {
+
     return false;
   }
 
   value = Wire.read();
+
   return true;
 }
 
 int16_t makeSignedValue(uint8_t high, uint8_t low) {
 
   uint16_t value =
-      ((uint16_t)high << 8) | low;
+    ((uint16_t)high << 8) | low;
 
   return (int16_t)value;
 }
 
-// =================================================
-// 5. MPU6050 INITIALIZATION
-// =================================================
+// ==================================================
+// 9. MPU6050 INITIALIZATION
+// ==================================================
 
 bool initializeMPU6050() {
 
@@ -128,12 +217,12 @@ bool initializeMPU6050() {
     return false;
   }
 
-  // Accelerometer: +/- 2g
+  // Accelerometer range: +/- 2g
   if (!writeRegister(ACCEL_CONFIG, 0x00)) {
     return false;
   }
 
-  // Gyroscope: +/- 250 dps
+  // Gyroscope range: +/- 250 dps
   if (!writeRegister(GYRO_CONFIG, 0x00)) {
     return false;
   }
@@ -143,15 +232,16 @@ bool initializeMPU6050() {
   return true;
 }
 
-// =================================================
-// 6. SENSOR READING FUNCTION
-// =================================================
+// ==================================================
+// 10. MPU6050 SENSOR READING
+// ==================================================
 
 bool readMPU6050(SensorData *data) {
 
   uint8_t raw[14];
 
   Wire.beginTransmission(MPU_ADDRESS);
+
   Wire.write(ACCEL_XOUT_H);
 
   if (Wire.endTransmission(false) != 0) {
@@ -161,6 +251,7 @@ bool readMPU6050(SensorData *data) {
   if (Wire.requestFrom(
         (uint8_t)MPU_ADDRESS,
         (uint8_t)14) != 14) {
+
     return false;
   }
 
@@ -173,13 +264,16 @@ bool readMPU6050(SensorData *data) {
     raw[i] = Wire.read();
   }
 
+  // Accelerometer
   data->ax = makeSignedValue(raw[0], raw[1]);
   data->ay = makeSignedValue(raw[2], raw[3]);
   data->az = makeSignedValue(raw[4], raw[5]);
 
+  // Temperature
   data->temperature =
-      makeSignedValue(raw[6], raw[7]);
+    makeSignedValue(raw[6], raw[7]);
 
+  // Gyroscope
   data->gx = makeSignedValue(raw[8], raw[9]);
   data->gy = makeSignedValue(raw[10], raw[11]);
   data->gz = makeSignedValue(raw[12], raw[13]);
@@ -187,11 +281,11 @@ bool readMPU6050(SensorData *data) {
   return true;
 }
 
-// =================================================
-// 7. TASK 1: SENSOR ACQUISITION
+// ==================================================
+// 11. TASK 1: SENSOR ACQUISITION
 // Priority: 3
 // Period: 200 ms
-// =================================================
+// ==================================================
 
 void sensorTask(void *parameter) {
 
@@ -208,21 +302,22 @@ void sensorTask(void *parameter) {
     sample.timestampUs = startUs;
 
     sample.periodUs =
-        (previousStartUs == 0)
-        ? 0
-        : startUs - previousStartUs;
+      (previousStartUs == 0)
+      ? 0
+      : startUs - previousStartUs;
 
     previousStartUs = startUs;
 
-    // Read MPU6050
+    // Read sensor
     sample.valid =
-        mpuReady && readMPU6050(&sample);
+      mpuReady && readMPU6050(&sample);
 
-    // Send latest reading to reporting task.
-    // Queue length is 1, so overwrite old data.
-    xQueueOverwrite(sensorQueue, &sample);
+    // Send latest sensor reading
+    xQueueOverwrite(
+      sensorQueue,
+      &sample
+    );
 
-    // Maintain a fixed sampling period
     vTaskDelayUntil(
       &lastWakeTime,
       pdMS_TO_TICKS(SENSOR_PERIOD_MS)
@@ -230,11 +325,11 @@ void sensorTask(void *parameter) {
   }
 }
 
-// =================================================
-// 8. TASK 2: LED HEARTBEAT
+// ==================================================
+// 12. TASK 2: LED HEARTBEAT
 // Priority: 1
 // Period: 500 ms
-// =================================================
+// ==================================================
 
 void ledTask(void *parameter) {
 
@@ -253,9 +348,9 @@ void ledTask(void *parameter) {
     timing.timestampUs = startUs;
 
     timing.periodUs =
-        (previousStartUs == 0)
-        ? 0
-        : startUs - previousStartUs;
+      (previousStartUs == 0)
+      ? 0
+      : startUs - previousStartUs;
 
     previousStartUs = startUs;
 
@@ -264,8 +359,11 @@ void ledTask(void *parameter) {
 
     digitalWrite(LED_PIN, ledState);
 
-    // Send LED timing to reporting task
-    xQueueOverwrite(ledTimingQueue, &timing);
+    // Transfer LED timing
+    xQueueOverwrite(
+      ledTimingQueue,
+      &timing
+    );
 
     vTaskDelayUntil(
       &lastWakeTime,
@@ -274,11 +372,11 @@ void ledTask(void *parameter) {
   }
 }
 
-// =================================================
-// 9. TASK 3: SERIAL REPORTING
+// ==================================================
+// 13. TASK 3: SERIAL REPORTING
 // Priority: 2
 // Period: 1000 ms
-// =================================================
+// ==================================================
 
 void serialReportTask(void *parameter) {
 
@@ -302,13 +400,13 @@ void serialReportTask(void *parameter) {
     uint64_t startUs = esp_timer_get_time();
 
     uint64_t serialPeriodUs =
-        (previousStartUs == 0)
-        ? 0
-        : startUs - previousStartUs;
+      (previousStartUs == 0)
+      ? 0
+      : startUs - previousStartUs;
 
     previousStartUs = startUs;
 
-    // Get newest sensor sample
+    // Receive latest sensor data
     if (xQueueReceive(
           sensorQueue,
           &newSensor,
@@ -317,7 +415,7 @@ void serialReportTask(void *parameter) {
       latestSensor = newSensor;
     }
 
-    // Get newest LED timing
+    // Receive latest LED timing
     if (xQueueReceive(
           ledTimingQueue,
           &newLedTiming,
@@ -326,112 +424,192 @@ void serialReportTask(void *parameter) {
       latestLedTiming = newLedTiming;
     }
 
-    // ---------------------------------------------
-    // TASK TIMING REPORT
-    // ---------------------------------------------
-
-    Serial.println();
-    Serial.println("================================");
-    Serial.println("       WEEK 1 TIMING LOG");
-    Serial.println("================================");
-
-    Serial.print("[SENSOR] Timestamp: ");
-    Serial.print(latestSensor.timestampUs / 1000.0, 2);
-
-    Serial.print(" ms | Period: ");
-    Serial.print(latestSensor.periodUs / 1000.0, 2);
-
-    Serial.println(" ms");
-
-    Serial.print("[LED] Timestamp: ");
-    Serial.print(latestLedTiming.timestampUs / 1000.0, 2);
-
-    Serial.print(" ms | Period: ");
-    Serial.print(latestLedTiming.periodUs / 1000.0, 2);
-
-    Serial.println(" ms");
-
-    Serial.print("[SERIAL] Timestamp: ");
-    Serial.print(startUs / 1000.0, 2);
-
-    Serial.print(" ms | Period: ");
-    Serial.print(serialPeriodUs / 1000.0, 2);
-
-    Serial.println(" ms");
-
-    // ---------------------------------------------
-    // SENSOR DATA REPORT
-    // ---------------------------------------------
-
-    if (latestSensor.valid) {
-
-      float ax = latestSensor.ax / 16384.0f;
-      float ay = latestSensor.ay / 16384.0f;
-      float az = latestSensor.az / 16384.0f;
-
-      float gx = latestSensor.gx / 131.0f;
-      float gy = latestSensor.gy / 131.0f;
-      float gz = latestSensor.gz / 131.0f;
-
-      float temp =
-          (latestSensor.temperature / 340.0f) + 36.53f;
+    // Acquire Serial mutex
+    if (acquireSerial()) {
 
       Serial.println();
-      Serial.println("------ MPU6050 DATA ------");
+      Serial.println("========== SERIAL REPORT BEGIN ==========");
 
-      Serial.print("Accel X: ");
-      Serial.print(ax, 2);
+      demoGap();
 
-      Serial.print(" g | Y: ");
-      Serial.print(ay, 2);
+      // Sensor timing
+      Serial.print("[SENSOR] Timestamp: ");
+      Serial.print(latestSensor.timestampUs / 1000.0, 2);
+      Serial.print(" ms | Period: ");
+      Serial.print(latestSensor.periodUs / 1000.0, 2);
+      Serial.println(" ms");
 
-      Serial.print(" g | Z: ");
-      Serial.print(az, 2);
+      demoGap();
 
-      Serial.println(" g");
+      // LED timing
+      Serial.print("[LED] Timestamp: ");
+      Serial.print(latestLedTiming.timestampUs / 1000.0, 2);
+      Serial.print(" ms | Period: ");
+      Serial.print(latestLedTiming.periodUs / 1000.0, 2);
+      Serial.println(" ms");
 
-      Serial.print("Gyro X: ");
-      Serial.print(gx, 2);
+      demoGap();
 
-      Serial.print(" dps | Y: ");
-      Serial.print(gy, 2);
+      // Serial reporting timing
+      Serial.print("[SERIAL] Timestamp: ");
+      Serial.print(startUs / 1000.0, 2);
+      Serial.print(" ms | Period: ");
+      Serial.print(serialPeriodUs / 1000.0, 2);
+      Serial.println(" ms");
 
-      Serial.print(" dps | Z: ");
-      Serial.print(gz, 2);
+      demoGap();
 
-      Serial.println(" dps");
+      // Sensor data
+      if (latestSensor.valid) {
 
-      Serial.print("Temperature: ");
-      Serial.print(temp, 2);
+        float ax = latestSensor.ax / 16384.0f;
+        float ay = latestSensor.ay / 16384.0f;
+        float az = latestSensor.az / 16384.0f;
 
-      Serial.println(" C");
+        float gx = latestSensor.gx / 131.0f;
+        float gy = latestSensor.gy / 131.0f;
+        float gz = latestSensor.gz / 131.0f;
 
-    } else {
+        float temp =
+          (latestSensor.temperature / 340.0f) + 36.53f;
 
-      Serial.println("[ERROR] MPU6050 data unavailable");
+        Serial.println("------ MPU6050 DATA ------");
+
+        demoGap();
+
+        Serial.print("Accel X: ");
+        Serial.print(ax, 2);
+        Serial.print(" g | Y: ");
+        Serial.print(ay, 2);
+        Serial.print(" g | Z: ");
+        Serial.print(az, 2);
+        Serial.println(" g");
+
+        demoGap();
+
+        Serial.print("Gyro X: ");
+        Serial.print(gx, 2);
+        Serial.print(" dps | Y: ");
+        Serial.print(gy, 2);
+        Serial.print(" dps | Z: ");
+        Serial.print(gz, 2);
+        Serial.println(" dps");
+
+        demoGap();
+
+        Serial.print("Temperature: ");
+        Serial.print(temp, 2);
+        Serial.println(" C");
+
+      } else {
+
+        Serial.println("[ERROR] Sensor data unavailable");
+      }
+
+      demoGap();
+
+      Serial.println("========== SERIAL REPORT END ============");
+
+      // Release Serial mutex
+      releaseSerial();
     }
-
-    Serial.println("================================");
   }
 }
 
-// =================================================
-// 10. ARDUINO SETUP
-// =================================================
+// ==================================================
+// 14. TASK 4: BUTTON EVENT
+// Priority: 2
+// Event-driven
+// ==================================================
+
+void buttonEventTask(void *parameter) {
+
+  while (true) {
+
+    // Wait until ISR gives semaphore
+    if (xSemaphoreTake(
+          buttonSemaphore,
+          portMAX_DELAY) == pdTRUE) {
+
+      // Acquire Serial mutex
+      if (acquireSerial()) {
+
+        Serial.println();
+        Serial.println("========== BUTTON EVENT BEGIN ==========");
+
+        demoGap();
+
+        Serial.println("[BUTTON] GPIO18 interrupt received");
+
+        demoGap();
+
+        Serial.println("[BUTTON] Binary semaphore received");
+
+        demoGap();
+
+        Serial.println("========== BUTTON EVENT END ============");
+
+        // Release Serial mutex
+        releaseSerial();
+      }
+    }
+  }
+}
+
+// ==================================================
+// 15. ARDUINO SETUP
+// ==================================================
 
 void setup() {
 
   Serial.begin(115200);
 
   pinMode(LED_PIN, OUTPUT);
-
   digitalWrite(LED_PIN, LOW);
+
+  // Configure button
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
 
   Serial.println();
   Serial.println("================================");
   Serial.println(" ESP32 FREERTOS SENSOR HUB");
-  Serial.println(" WEEK 1 - TASK SCHEDULING");
+  Serial.println(" WEEK 2 - SYNCHRONIZATION");
   Serial.println("================================");
+
+  // Create Serial mutex
+  serialMutex = xSemaphoreCreateMutex();
+
+  // Create binary semaphore
+  buttonSemaphore = xSemaphoreCreateBinary();
+
+  // Create sensor queue
+  sensorQueue = xQueueCreate(
+    1,
+    sizeof(SensorData)
+  );
+
+  // Create LED timing queue
+  ledTimingQueue = xQueueCreate(
+    1,
+    sizeof(TaskTiming)
+  );
+
+  // Check FreeRTOS objects
+  if (serialMutex == NULL ||
+      buttonSemaphore == NULL ||
+      sensorQueue == NULL ||
+      ledTimingQueue == NULL) {
+
+    Serial.println("[FATAL] FreeRTOS object creation failed");
+
+    while (true) {
+      vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+  }
+
+  Serial.println("[BOOT] Serial mutex created");
+  Serial.println("[BOOT] Binary semaphore created");
+  Serial.println("[BOOT] Queues created");
 
   // Initialize I2C
   Wire.begin(MPU_SDA, MPU_SCL);
@@ -439,44 +617,16 @@ void setup() {
 
   Serial.println("[BOOT] I2C initialized");
 
-  // Initialize sensor
+  // Initialize MPU6050
   mpuReady = initializeMPU6050();
 
   if (mpuReady) {
-    Serial.println("[BOOT] MPU6050 detected: 0x68");
+    Serial.println("[MPU6050] Detected at 0x68");
   } else {
     Serial.println("[ERROR] MPU6050 not detected");
   }
 
-  // Create latest-value queues.
-  // xQueueOverwrite requires a queue of length 1.
-  sensorQueue = xQueueCreate(
-    1,
-    sizeof(SensorData)
-  );
-
-  ledTimingQueue = xQueueCreate(
-    1,
-    sizeof(TaskTiming)
-  );
-
-  if (sensorQueue == NULL ||
-      ledTimingQueue == NULL) {
-
-    Serial.println("[FATAL] Queue creation failed");
-
-    while (true) {
-      vTaskDelay(pdMS_TO_TICKS(1000));
-    }
-  }
-
-  Serial.println("[BOOT] Queues created");
-
-  // -----------------------------------------------
-  // CREATE TASK 1: SENSOR ACQUISITION
-  // Priority = 3
-  // -----------------------------------------------
-
+  // Create Sensor Task
   BaseType_t sensorResult = xTaskCreate(
     sensorTask,
     "SensorRead",
@@ -486,11 +636,7 @@ void setup() {
     NULL
   );
 
-  // -----------------------------------------------
-  // CREATE TASK 2: LED HEARTBEAT
-  // Priority = 1
-  // -----------------------------------------------
-
+  // Create LED Task
   BaseType_t ledResult = xTaskCreate(
     ledTask,
     "LEDHeartbeat",
@@ -500,11 +646,7 @@ void setup() {
     NULL
   );
 
-  // -----------------------------------------------
-  // CREATE TASK 3: SERIAL REPORTING
-  // Priority = 2
-  // -----------------------------------------------
-
+  // Create Serial Task
   BaseType_t serialResult = xTaskCreate(
     serialReportTask,
     "SerialReport",
@@ -514,31 +656,61 @@ void setup() {
     NULL
   );
 
-  // Print task creation status
+  // Create Button Task
+  BaseType_t buttonResult = xTaskCreate(
+    buttonEventTask,
+    "ButtonEvent",
+    3072,
+    NULL,
+    BUTTON_PRIORITY,
+    NULL
+  );
+
   Serial.println();
 
-  Serial.print("[CREATE] Sensor Task: ");
+  Serial.print("[TASK] Sensor: ");
   Serial.println(sensorResult == pdPASS ? "SUCCESS" : "FAILED");
 
-  Serial.print("[CREATE] LED Task: ");
+  Serial.print("[TASK] LED: ");
   Serial.println(ledResult == pdPASS ? "SUCCESS" : "FAILED");
 
-  Serial.print("[CREATE] Serial Task: ");
+  Serial.print("[TASK] Serial: ");
   Serial.println(serialResult == pdPASS ? "SUCCESS" : "FAILED");
 
+  Serial.print("[TASK] Button: ");
+  Serial.println(buttonResult == pdPASS ? "SUCCESS" : "FAILED");
+
+  Serial.println("[MODE] Serial mutex: ENABLED");
+  Serial.println("[MODE] Demonstration delays: DISABLED");
+
+  // Attach interrupt if Button Task exists
+  if (buttonResult == pdPASS) {
+
+    attachInterrupt(
+      digitalPinToInterrupt(BUTTON_PIN),
+      buttonISR,
+      FALLING
+    );
+
+    Serial.println("[BOOT] GPIO18 interrupt attached");
+
+  } else {
+
+    Serial.println("[ERROR] Button interrupt not attached");
+  }
+
   Serial.println();
-  Serial.println("[BOOT] Three application tasks configured");
-  Serial.println("[BOOT] Starting periodic execution...");
+  Serial.println("[BOOT] Week 2 initialization complete");
+  Serial.println("[BOOT] Press the blue EVENT button");
+  Serial.println("================================");
 }
 
-// =================================================
-// 11. REQUIRED ARDUINO LOOP
-// =================================================
+// ==================================================
+// 16. REQUIRED ARDUINO LOOP
+// ==================================================
 
 void loop() {
 
-  // No application work is performed here.
-  // The three custom FreeRTOS tasks do the work.
-
+  // Application tasks handle the project functionality
   vTaskDelay(pdMS_TO_TICKS(1000));
 }
