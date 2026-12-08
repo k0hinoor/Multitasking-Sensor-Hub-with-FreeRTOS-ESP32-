@@ -8,7 +8,7 @@ Week 1 established periodic tasks and timestamp-based timing measurements. In We
 
 ## Project overview
 
-![Wokwi base circuit: ESP32, MPU6050 and LED](assets/wokwi-base-circuit.png)
+![Wokwi base circuit](wokwi-base-circuit.png)
 
 The simulation uses an MPU6050 to provide accelerometer, gyroscope, and temperature data. A red LED provides a visual heartbeat, and a pushbutton connected to GPIO18 generates an interrupt-driven event.
 
@@ -44,7 +44,7 @@ The simulation uses an MPU6050 to provide accelerometer, gyroscope, and temperat
 
 The Wokwi tactile pushbutton has four terminals arranged as two internally connected contact groups. Connect GPIO18 to one group and GND to the opposite group.
 
-![Wokwi four-terminal pushbutton component](assets/wokwi-pushbutton-component.png)
+![Wokwi pushbutton component](wokwi-pushbutton-component.png)
 
 ## FreeRTOS task architecture
 
@@ -125,25 +125,25 @@ These are observed Wokwi simulation values, not a physical-hardware benchmark or
 
 Configured Wokwi values: acceleration X/Y/Z = `0.50 / -0.25 / 0.85 g`, gyroscope X/Y/Z = `10 / 20 / 45 dps`, and temperature = `26 °C`.
 
-![MPU6050 sensor readings](assets/mpu6050-sensor-readings.png)
+![MPU6050 sensor readings](mpu6050-sensor-readings.png)
 
 ### Button interrupt and binary semaphore
 
 Pressing the EVENT button triggers the GPIO18 interrupt. The ISR gives the binary semaphore, and the waiting `ButtonEvent` task prints the event message.
 
-![Button interrupt and semaphore output](assets/button-interrupt-semaphore.png)
+![Button interrupt and semaphore](button-interrupt-semaphore.png)
 
 ### Mutex experiment: without protection
 
 For the comparison, the firmware was run with the Serial mutex disabled and short demonstration gaps enabled. The captured output shows button-task text appearing in the middle of the Serial report, demonstrating interleaved writes to a shared output stream.
 
-![Serial output with mutex disabled](assets/mutex-disabled-interleaving.png)
+![Mutex disabled - interleaved output](mutex-disabled-interleaving.png)
 
 ### Mutex experiment: with protection
 
 With the mutex enabled, the reporting task keeps its multi-line output together. The button task waits until the reporting task releases the mutex before writing its event message.
 
-![Serial output with mutex enabled](assets/mutex-enabled-protected-output.png)
+![Mutex enabled - protected output](mutex-enabled-protected-output.png)
 
 ## Normal operating configuration
 
