@@ -145,7 +145,7 @@ The deliberate recovery test was confirmed in the Serial Monitor with these mess
 
 Add a screenshot of that Serial Monitor section as:
 
-![Wi-Fi and MQTT Reconnection](04_wifi_mqtt_reconnection.png)
+![Wi-Fi and MQTT Reconnection](./04_wifi_mqtt_reconnection.png)
 
 ## Project files
 
