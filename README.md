@@ -130,7 +130,7 @@ This capture shows buffered MQTT messages and subsequent published sequence numb
 
 The HiveMQ WebSocket client received the JSON telemetry shown in the example payload above. **Add a screenshot of the HiveMQ Messages panel here before final submission** so the received-data evidence is visible in the repository:
 
-![MQTT Received Messages](03_hivemq_received_messages.png)
+![MQTT Received Messages](03_hivemq_received_messages.webp)
 
 ### 4. Wi-Fi and MQTT reconnection
 
