@@ -1,6 +1,9 @@
 
 #include <Arduino.h>
 #include <Wire.h>
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <LittleFS.h>
 #include <esp_timer.h>
 
 #include "freertos/FreeRTOS.h"
@@ -8,9 +11,9 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 
-// ==================================================
+// =====================================================
 // 1. HARDWARE CONFIGURATION
-// ==================================================
+// =====================================================
 
 #define LED_PIN       2
 #define BUTTON_PIN    18
@@ -19,43 +22,57 @@
 #define MPU_SCL       22
 #define MPU_ADDRESS   0x68
 
-// MPU6050 registers
 #define WHO_AM_I_REG  0x75
 #define PWR_MGMT_1    0x6B
 #define ACCEL_CONFIG  0x1C
 #define GYRO_CONFIG   0x1B
 #define ACCEL_XOUT_H  0x3B
 
-// Task priorities
-#define SENSOR_PRIORITY   3
-#define SERIAL_PRIORITY   2
-#define BUTTON_PRIORITY   2
-#define LED_PRIORITY      1
+// =====================================================
+// 2. WIFI AND MQTT CONFIGURATION
+// =====================================================
 
-// Task periods
+#define WIFI_SSID     "Wokwi-GUEST"
+#define WIFI_PASSWORD ""
+
+#define MQTT_HOST     "broker.hivemq.com"
+#define MQTT_PORT     1883
+
+#define MQTT_TOPIC    "wokwi/sensorhub/week3/esp32-7f3a/telemetry"
+
+// =====================================================
+// 3. LITTLEFS CONFIGURATION
+// =====================================================
+
+#define LOG_FILE          "/sensor.csv"
+#define ARCHIVE_FILE      "/sensor_old.csv"
+#define LOG_ROTATE_BYTES  (16 * 1024)
+
+// =====================================================
+// 4. TASK CONFIGURATION
+// =====================================================
+
 #define SENSOR_PERIOD_MS  200
-#define SERIAL_PERIOD_MS  1000
+#define REPORT_PERIOD_MS  1000
 #define LED_PERIOD_MS     500
 
-// ==================================================
-// 2. OPERATING CONFIGURATION
-// ==================================================
+#define SENSOR_PRIORITY   4
+#define MQTT_PRIORITY     3
+#define BUTTON_PRIORITY   3
+#define LOGGER_PRIORITY   2
+#define REPORT_PRIORITY   2
+#define LED_PRIORITY      1
 
-// Serial mutex protection enabled
-#define USE_SERIAL_MUTEX 1
+#define LOGGER_QUEUE_SIZE  32
+#define MQTT_QUEUE_SIZE    128
 
-// Experimental delays disabled
-#define SERIAL_INTERLEAVING_DEMO 0
-
-#define DEMO_GAP_MS 50
-
-// ==================================================
-// 3. DATA STRUCTURES
-// ==================================================
+// =====================================================
+// 5. DATA STRUCTURES
+// =====================================================
 
 struct SensorData {
-
   bool valid;
+  uint32_t sequence;
 
   int16_t ax;
   int16_t ay;
@@ -72,94 +89,107 @@ struct SensorData {
 };
 
 struct TaskTiming {
-
   uint64_t timestampUs;
   uint64_t periodUs;
 };
 
-// ==================================================
-// 4. GLOBAL FREERTOS OBJECTS
-// ==================================================
+// =====================================================
+// 6. GLOBAL OBJECTS
+// =====================================================
 
-QueueHandle_t sensorQueue;
-QueueHandle_t ledTimingQueue;
+QueueHandle_t loggerQueue = NULL;
+QueueHandle_t mqttQueue = NULL;
+QueueHandle_t reportQueue = NULL;
+QueueHandle_t ledTimingQueue = NULL;
 
-SemaphoreHandle_t serialMutex;
-SemaphoreHandle_t buttonSemaphore;
+SemaphoreHandle_t serialMutex = NULL;
+SemaphoreHandle_t buttonSemaphore = NULL;
+
+WiFiClient networkClient;
+PubSubClient mqttClient(networkClient);
 
 bool mpuReady = false;
+bool littleFSReady = false;
 
-// ==================================================
-// 5. DEMONSTRATION DELAY
-// ==================================================
+uint32_t sensorSequence = 0;
 
-void demoGap() {
+portMUX_TYPE statsMux = portMUX_INITIALIZER_UNLOCKED;
 
-#if SERIAL_INTERLEAVING_DEMO
+uint32_t mqttQueueDrops = 0;
+uint32_t loggerQueueDrops = 0;
+uint32_t sensorErrors = 0;
+uint32_t mqttPublished = 0;
+uint32_t loggerErrors = 0;
 
-  vTaskDelay(pdMS_TO_TICKS(DEMO_GAP_MS));
+// TEMPORARY WIFI RECOVERY TEST FLAG
+volatile bool wifiRecoveryTestRequested = false;
 
-#endif
+// =====================================================
+// 7. STATISTICS FUNCTIONS
+// =====================================================
+
+void incrementCounter(uint32_t &counter) {
+  portENTER_CRITICAL(&statsMux);
+  counter++;
+  portEXIT_CRITICAL(&statsMux);
 }
 
-// ==================================================
-// 6. SERIAL MUTEX CONTROL
-// ==================================================
+uint32_t readCounter(uint32_t &counter) {
+  uint32_t value;
+
+  portENTER_CRITICAL(&statsMux);
+  value = counter;
+  portEXIT_CRITICAL(&statsMux);
+
+  return value;
+}
+
+// =====================================================
+// 8. SERIAL MUTEX
+// =====================================================
 
 bool acquireSerial() {
-
-#if USE_SERIAL_MUTEX
-
-  return xSemaphoreTake(
-    serialMutex,
-    portMAX_DELAY
-  ) == pdTRUE;
-
-#else
-
-  return true;
-
-#endif
+  return xSemaphoreTake(serialMutex, portMAX_DELAY) == pdTRUE;
 }
 
 void releaseSerial() {
-
-#if USE_SERIAL_MUTEX
-
   xSemaphoreGive(serialMutex);
-
-#endif
 }
 
-// ==================================================
-// 7. BUTTON INTERRUPT SERVICE ROUTINE
-// ==================================================
+void serialLog(const char *message) {
+  if (acquireSerial()) {
+    Serial.println(message);
+    releaseSerial();
+  }
+}
+
+// =====================================================
+// 9. BUTTON INTERRUPT
+// =====================================================
 
 void IRAM_ATTR buttonISR() {
 
+  // Temporary recovery test trigger
+  wifiRecoveryTestRequested = true;
+
   BaseType_t higherPriorityTaskWoken = pdFALSE;
 
-  // Give binary semaphore from ISR
   xSemaphoreGiveFromISR(
     buttonSemaphore,
     &higherPriorityTaskWoken
   );
 
-  // Request context switch if required
   if (higherPriorityTaskWoken == pdTRUE) {
-
     portYIELD_FROM_ISR();
   }
 }
 
-// ==================================================
-// 8. MPU6050 REGISTER FUNCTIONS
-// ==================================================
+// =====================================================
+// 10. MPU6050 REGISTER FUNCTIONS
+// =====================================================
 
 bool writeRegister(uint8_t reg, uint8_t value) {
-
   Wire.beginTransmission(MPU_ADDRESS);
-
   Wire.write(reg);
   Wire.write(value);
 
@@ -167,9 +197,7 @@ bool writeRegister(uint8_t reg, uint8_t value) {
 }
 
 bool readRegister(uint8_t reg, uint8_t &value) {
-
   Wire.beginTransmission(MPU_ADDRESS);
-
   Wire.write(reg);
 
   if (Wire.endTransmission(false) != 0) {
@@ -179,29 +207,23 @@ bool readRegister(uint8_t reg, uint8_t &value) {
   if (Wire.requestFrom(
         (uint8_t)MPU_ADDRESS,
         (uint8_t)1) != 1) {
-
     return false;
   }
 
   value = Wire.read();
-
   return true;
 }
 
 int16_t makeSignedValue(uint8_t high, uint8_t low) {
-
-  uint16_t value =
-    ((uint16_t)high << 8) | low;
-
+  uint16_t value = ((uint16_t)high << 8) | low;
   return (int16_t)value;
 }
 
-// ==================================================
-// 9. MPU6050 INITIALIZATION
-// ==================================================
+// =====================================================
+// 11. MPU6050 INITIALIZATION
+// =====================================================
 
 bool initializeMPU6050() {
-
   uint8_t deviceID = 0;
 
   if (!readRegister(WHO_AM_I_REG, deviceID)) {
@@ -212,36 +234,30 @@ bool initializeMPU6050() {
     return false;
   }
 
-  // Wake up sensor
   if (!writeRegister(PWR_MGMT_1, 0x00)) {
     return false;
   }
 
-  // Accelerometer range: +/- 2g
   if (!writeRegister(ACCEL_CONFIG, 0x00)) {
     return false;
   }
 
-  // Gyroscope range: +/- 250 dps
   if (!writeRegister(GYRO_CONFIG, 0x00)) {
     return false;
   }
 
   vTaskDelay(pdMS_TO_TICKS(100));
-
   return true;
 }
 
-// ==================================================
-// 10. MPU6050 SENSOR READING
-// ==================================================
+// =====================================================
+// 12. MPU6050 DATA ACQUISITION
+// =====================================================
 
 bool readMPU6050(SensorData *data) {
-
   uint8_t raw[14];
 
   Wire.beginTransmission(MPU_ADDRESS);
-
   Wire.write(ACCEL_XOUT_H);
 
   if (Wire.endTransmission(false) != 0) {
@@ -251,12 +267,10 @@ bool readMPU6050(SensorData *data) {
   if (Wire.requestFrom(
         (uint8_t)MPU_ADDRESS,
         (uint8_t)14) != 14) {
-
     return false;
   }
 
   for (int i = 0; i < 14; i++) {
-
     if (!Wire.available()) {
       return false;
     }
@@ -264,16 +278,12 @@ bool readMPU6050(SensorData *data) {
     raw[i] = Wire.read();
   }
 
-  // Accelerometer
   data->ax = makeSignedValue(raw[0], raw[1]);
   data->ay = makeSignedValue(raw[2], raw[3]);
   data->az = makeSignedValue(raw[4], raw[5]);
 
-  // Temperature
-  data->temperature =
-    makeSignedValue(raw[6], raw[7]);
+  data->temperature = makeSignedValue(raw[6], raw[7]);
 
-  // Gyroscope
   data->gx = makeSignedValue(raw[8], raw[9]);
   data->gy = makeSignedValue(raw[10], raw[11]);
   data->gz = makeSignedValue(raw[12], raw[13]);
@@ -281,14 +291,172 @@ bool readMPU6050(SensorData *data) {
   return true;
 }
 
-// ==================================================
-// 11. TASK 1: SENSOR ACQUISITION
-// Priority: 3
-// Period: 200 ms
-// ==================================================
+// =====================================================
+// 13. SENSOR CONVERSION
+// =====================================================
+
+float accelX(const SensorData &s) {
+  return s.ax / 16384.0f;
+}
+
+float accelY(const SensorData &s) {
+  return s.ay / 16384.0f;
+}
+
+float accelZ(const SensorData &s) {
+  return s.az / 16384.0f;
+}
+
+float gyroX(const SensorData &s) {
+  return s.gx / 131.0f;
+}
+
+float gyroY(const SensorData &s) {
+  return s.gy / 131.0f;
+}
+
+float gyroZ(const SensorData &s) {
+  return s.gz / 131.0f;
+}
+
+float sensorTemperature(const SensorData &s) {
+  return (s.temperature / 340.0f) + 36.53f;
+}
+
+// =====================================================
+// 14. LITTLEFS INITIALIZATION
+// =====================================================
+
+bool initializeLittleFS() {
+  if (!LittleFS.begin(true)) {
+    Serial.println("[LITTLEFS] Mount failed");
+    return false;
+  }
+
+  Serial.println("[LITTLEFS] Mounted successfully");
+
+  if (!LittleFS.exists(LOG_FILE)) {
+    File file = LittleFS.open(LOG_FILE, FILE_WRITE);
+
+    if (!file) {
+      Serial.println("[LITTLEFS] Cannot create log file");
+      return false;
+    }
+
+    file.println(
+      "sequence,uptime_ms,accel_x,accel_y,accel_z,"
+      "gyro_x,gyro_y,gyro_z,temperature"
+    );
+
+    file.close();
+  }
+
+  Serial.print("[LITTLEFS] Total bytes: ");
+  Serial.println(LittleFS.totalBytes());
+
+  return true;
+}
+
+// =====================================================
+// 15. LITTLEFS FILE ROTATION
+// =====================================================
+
+bool rotateLogFile() {
+  if (LittleFS.exists(ARCHIVE_FILE)) {
+    LittleFS.remove(ARCHIVE_FILE);
+  }
+
+  if (LittleFS.exists(LOG_FILE)) {
+    if (!LittleFS.rename(LOG_FILE, ARCHIVE_FILE)) {
+      serialLog("[LITTLEFS] File rename failed");
+      return false;
+    }
+  }
+
+  File file = LittleFS.open(LOG_FILE, FILE_WRITE);
+
+  if (!file) {
+    return false;
+  }
+
+  file.println(
+    "sequence,uptime_ms,accel_x,accel_y,accel_z,"
+    "gyro_x,gyro_y,gyro_z,temperature"
+  );
+
+  file.close();
+
+  serialLog("[LITTLEFS] Log rotated successfully");
+
+  return true;
+}
+
+// =====================================================
+// 16. WRITE SENSOR DATA TO LITTLEFS
+// =====================================================
+
+bool writeSensorLog(const SensorData &s) {
+  char record[220];
+
+  int length = snprintf(
+    record,
+    sizeof(record),
+
+    "%lu,%llu,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
+
+    (unsigned long)s.sequence,
+
+    (unsigned long long)(s.timestampUs / 1000ULL),
+
+    accelX(s),
+    accelY(s),
+    accelZ(s),
+
+    gyroX(s),
+    gyroY(s),
+    gyroZ(s),
+
+    sensorTemperature(s)
+  );
+
+  if (length < 0 || length >= (int)sizeof(record)) {
+    return false;
+  }
+
+  File file = LittleFS.open(LOG_FILE, FILE_APPEND);
+
+  if (!file) {
+    return false;
+  }
+
+  bool needsRotation =
+    file.size() + (size_t)length > LOG_ROTATE_BYTES;
+
+  file.close();
+
+  if (needsRotation && !rotateLogFile()) {
+    return false;
+  }
+
+  file = LittleFS.open(LOG_FILE, FILE_APPEND);
+
+  if (!file) {
+    return false;
+  }
+
+  size_t written = file.print(record);
+
+  file.close();
+
+  return written == (size_t)length;
+}
+
+// =====================================================
+// 17. TASK 1: SENSOR ACQUISITION
+// Priority: 4 | Period: 200 ms
+// =====================================================
 
 void sensorTask(void *parameter) {
-
   SensorData sample = {};
 
   TickType_t lastWakeTime = xTaskGetTickCount();
@@ -296,27 +464,38 @@ void sensorTask(void *parameter) {
   uint64_t previousStartUs = 0;
 
   while (true) {
-
     uint64_t startUs = esp_timer_get_time();
 
     sample.timestampUs = startUs;
 
     sample.periodUs =
-      (previousStartUs == 0)
+      previousStartUs == 0
       ? 0
       : startUs - previousStartUs;
 
     previousStartUs = startUs;
 
-    // Read sensor
-    sample.valid =
-      mpuReady && readMPU6050(&sample);
+    sample.sequence = ++sensorSequence;
 
-    // Send latest sensor reading
-    xQueueOverwrite(
-      sensorQueue,
-      &sample
-    );
+    sample.valid = mpuReady && readMPU6050(&sample);
+
+    if (sample.valid) {
+
+      xQueueOverwrite(reportQueue, &sample);
+
+      if (loggerQueue != NULL) {
+        if (xQueueSend(loggerQueue, &sample, 0) != pdPASS) {
+          incrementCounter(loggerQueueDrops);
+        }
+      }
+
+      if (xQueueSend(mqttQueue, &sample, 0) != pdPASS) {
+        incrementCounter(mqttQueueDrops);
+      }
+
+    } else {
+      incrementCounter(sensorErrors);
+    }
 
     vTaskDelayUntil(
       &lastWakeTime,
@@ -325,14 +504,12 @@ void sensorTask(void *parameter) {
   }
 }
 
-// ==================================================
-// 12. TASK 2: LED HEARTBEAT
-// Priority: 1
-// Period: 500 ms
-// ==================================================
+// =====================================================
+// 18. TASK 2: LED HEARTBEAT
+// Priority: 1 | Period: 500 ms
+// =====================================================
 
 void ledTask(void *parameter) {
-
   bool ledState = false;
 
   TickType_t lastWakeTime = xTaskGetTickCount();
@@ -342,28 +519,22 @@ void ledTask(void *parameter) {
   TaskTiming timing = {};
 
   while (true) {
-
     uint64_t startUs = esp_timer_get_time();
 
     timing.timestampUs = startUs;
 
     timing.periodUs =
-      (previousStartUs == 0)
+      previousStartUs == 0
       ? 0
       : startUs - previousStartUs;
 
     previousStartUs = startUs;
 
-    // Toggle LED
     ledState = !ledState;
 
     digitalWrite(LED_PIN, ledState);
 
-    // Transfer LED timing
-    xQueueOverwrite(
-      ledTimingQueue,
-      &timing
-    );
+    xQueueOverwrite(ledTimingQueue, &timing);
 
     vTaskDelayUntil(
       &lastWakeTime,
@@ -372,244 +543,524 @@ void ledTask(void *parameter) {
   }
 }
 
-// ==================================================
-// 13. TASK 3: SERIAL REPORTING
-// Priority: 2
-// Period: 1000 ms
-// ==================================================
+// =====================================================
+// 19. TASK 3: SERIAL REPORTING
+// Priority: 2 | Period: 1000 ms
+// =====================================================
 
 void serialReportTask(void *parameter) {
-
   TickType_t lastWakeTime = xTaskGetTickCount();
+
+  SensorData sample = {};
+  TaskTiming ledTiming = {};
 
   uint64_t previousStartUs = 0;
 
-  SensorData latestSensor = {};
-  TaskTiming latestLedTiming = {};
-
-  SensorData newSensor = {};
-  TaskTiming newLedTiming = {};
-
   while (true) {
-
     vTaskDelayUntil(
       &lastWakeTime,
-      pdMS_TO_TICKS(SERIAL_PERIOD_MS)
+      pdMS_TO_TICKS(REPORT_PERIOD_MS)
     );
 
-    uint64_t startUs = esp_timer_get_time();
+    uint64_t nowUs = esp_timer_get_time();
 
-    uint64_t serialPeriodUs =
-      (previousStartUs == 0)
+    uint64_t reportPeriod =
+      previousStartUs == 0
       ? 0
-      : startUs - previousStartUs;
+      : nowUs - previousStartUs;
 
-    previousStartUs = startUs;
+    previousStartUs = nowUs;
 
-    // Receive latest sensor data
-    if (xQueueReceive(
-          sensorQueue,
-          &newSensor,
-          0) == pdPASS) {
+    bool hasSensor =
+      xQueueReceive(reportQueue, &sample, 0) == pdPASS;
 
-      latestSensor = newSensor;
+    xQueueReceive(ledTimingQueue, &ledTiming, 0);
+
+    if (!acquireSerial()) {
+      continue;
     }
 
-    // Receive latest LED timing
-    if (xQueueReceive(
-          ledTimingQueue,
-          &newLedTiming,
-          0) == pdPASS) {
+    Serial.println();
+    Serial.println("========== WEEK 3 SENSOR REPORT ==========");
 
-      latestLedTiming = newLedTiming;
+    if (hasSensor && sample.valid) {
+      Serial.print("[SENSOR] Sequence: ");
+      Serial.println(sample.sequence);
+
+      Serial.print("Accel X: ");
+      Serial.print(accelX(sample), 2);
+      Serial.print(" g | Y: ");
+      Serial.print(accelY(sample), 2);
+      Serial.print(" g | Z: ");
+      Serial.print(accelZ(sample), 2);
+      Serial.println(" g");
+
+      Serial.print("Gyro X: ");
+      Serial.print(gyroX(sample), 2);
+      Serial.print(" dps | Y: ");
+      Serial.print(gyroY(sample), 2);
+      Serial.print(" dps | Z: ");
+      Serial.print(gyroZ(sample), 2);
+      Serial.println(" dps");
+
+      Serial.print("Temperature: ");
+      Serial.print(sensorTemperature(sample), 2);
+      Serial.println(" C");
+
+      Serial.print("Sensor period: ");
+      Serial.print(sample.periodUs / 1000.0, 2);
+      Serial.println(" ms");
+
+    } else {
+      Serial.println("[REPORT] Waiting for sensor data");
     }
 
-    // Acquire Serial mutex
-    if (acquireSerial()) {
+    Serial.print("[REPORT] Execution period: ");
+    Serial.print(reportPeriod / 1000.0, 2);
+    Serial.println(" ms");
 
-      Serial.println();
-      Serial.println("========== SERIAL REPORT BEGIN ==========");
+    Serial.print("[LED] Period: ");
+    Serial.print(ledTiming.periodUs / 1000.0, 2);
+    Serial.println(" ms");
 
-      demoGap();
+    Serial.print("[MQTT] Buffered messages: ");
+    Serial.println(uxQueueMessagesWaiting(mqttQueue));
 
-      // Sensor timing
-      Serial.print("[SENSOR] Timestamp: ");
-      Serial.print(latestSensor.timestampUs / 1000.0, 2);
-      Serial.print(" ms | Period: ");
-      Serial.print(latestSensor.periodUs / 1000.0, 2);
-      Serial.println(" ms");
+    Serial.print("[MQTT] Published messages: ");
+    Serial.println(readCounter(mqttPublished));
 
-      demoGap();
+    Serial.print("[MQTT] Queue overflow count: ");
+    Serial.println(readCounter(mqttQueueDrops));
 
-      // LED timing
-      Serial.print("[LED] Timestamp: ");
-      Serial.print(latestLedTiming.timestampUs / 1000.0, 2);
-      Serial.print(" ms | Period: ");
-      Serial.print(latestLedTiming.periodUs / 1000.0, 2);
-      Serial.println(" ms");
+    Serial.print("[LOGGER] Queue overflow count: ");
+    Serial.println(readCounter(loggerQueueDrops));
 
-      demoGap();
+    Serial.print("[SENSOR] Read error count: ");
+    Serial.println(readCounter(sensorErrors));
 
-      // Serial reporting timing
-      Serial.print("[SERIAL] Timestamp: ");
-      Serial.print(startUs / 1000.0, 2);
-      Serial.print(" ms | Period: ");
-      Serial.print(serialPeriodUs / 1000.0, 2);
-      Serial.println(" ms");
+    Serial.println("==========================================");
 
-      demoGap();
-
-      // Sensor data
-      if (latestSensor.valid) {
-
-        float ax = latestSensor.ax / 16384.0f;
-        float ay = latestSensor.ay / 16384.0f;
-        float az = latestSensor.az / 16384.0f;
-
-        float gx = latestSensor.gx / 131.0f;
-        float gy = latestSensor.gy / 131.0f;
-        float gz = latestSensor.gz / 131.0f;
-
-        float temp =
-          (latestSensor.temperature / 340.0f) + 36.53f;
-
-        Serial.println("------ MPU6050 DATA ------");
-
-        demoGap();
-
-        Serial.print("Accel X: ");
-        Serial.print(ax, 2);
-        Serial.print(" g | Y: ");
-        Serial.print(ay, 2);
-        Serial.print(" g | Z: ");
-        Serial.print(az, 2);
-        Serial.println(" g");
-
-        demoGap();
-
-        Serial.print("Gyro X: ");
-        Serial.print(gx, 2);
-        Serial.print(" dps | Y: ");
-        Serial.print(gy, 2);
-        Serial.print(" dps | Z: ");
-        Serial.print(gz, 2);
-        Serial.println(" dps");
-
-        demoGap();
-
-        Serial.print("Temperature: ");
-        Serial.print(temp, 2);
-        Serial.println(" C");
-
-      } else {
-
-        Serial.println("[ERROR] Sensor data unavailable");
-      }
-
-      demoGap();
-
-      Serial.println("========== SERIAL REPORT END ============");
-
-      // Release Serial mutex
-      releaseSerial();
-    }
+    releaseSerial();
   }
 }
 
-// ==================================================
-// 14. TASK 4: BUTTON EVENT
-// Priority: 2
-// Event-driven
-// ==================================================
+// =====================================================
+// 20. TASK 4: BUTTON EVENT
+// Priority: 3
+// =====================================================
 
 void buttonEventTask(void *parameter) {
-
   while (true) {
-
-    // Wait until ISR gives semaphore
     if (xSemaphoreTake(
           buttonSemaphore,
           portMAX_DELAY) == pdTRUE) {
 
-      // Acquire Serial mutex
       if (acquireSerial()) {
-
         Serial.println();
-        Serial.println("========== BUTTON EVENT BEGIN ==========");
-
-        demoGap();
-
         Serial.println("[BUTTON] GPIO18 interrupt received");
-
-        demoGap();
-
         Serial.println("[BUTTON] Binary semaphore received");
+        Serial.println("[BUTTON] Recovery test requested");
 
-        demoGap();
-
-        Serial.println("========== BUTTON EVENT END ============");
-
-        // Release Serial mutex
         releaseSerial();
       }
     }
   }
 }
 
-// ==================================================
-// 15. ARDUINO SETUP
-// ==================================================
+// =====================================================
+// 21. TASK 5: LITTLEFS LOGGER
+// Priority: 2
+// =====================================================
+
+void loggerTask(void *parameter) {
+  SensorData sample;
+
+  uint32_t successfulWrites = 0;
+  uint32_t lastStatusTime = millis();
+
+  while (true) {
+    if (xQueueReceive(
+          loggerQueue,
+          &sample,
+          pdMS_TO_TICKS(500)) == pdPASS) {
+
+      if (sample.valid) {
+        if (writeSensorLog(sample)) {
+          successfulWrites++;
+        } else {
+          incrementCounter(loggerErrors);
+          serialLog("[LITTLEFS] Write failed");
+        }
+      }
+    }
+
+    if (millis() - lastStatusTime >= 10000) {
+      lastStatusTime = millis();
+
+      char message[100];
+
+      snprintf(
+        message,
+        sizeof(message),
+        "[LITTLEFS] Records written: %lu | Used bytes: %lu",
+        (unsigned long)successfulWrites,
+        (unsigned long)LittleFS.usedBytes()
+      );
+
+      serialLog(message);
+    }
+  }
+}
+
+// =====================================================
+// 22. TASK 6: MQTT PUBLISHER + RECOVERY TEST
+// Priority: 3
+// =====================================================
+
+void mqttPublisherTask(void *parameter) {
+  char clientId[48];
+
+  snprintf(
+    clientId,
+    sizeof(clientId),
+    "sensorhub-%08lx",
+    (unsigned long)esp_random()
+  );
+
+  mqttClient.setServer(MQTT_HOST, MQTT_PORT);
+  mqttClient.setKeepAlive(30);
+  mqttClient.setSocketTimeout(5);
+
+  if (!mqttClient.setBufferSize(512)) {
+    serialLog("[MQTT] Warning: Buffer allocation failed");
+  }
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.setSleep(false);
+
+  WiFi.begin(
+    WIFI_SSID,
+    WIFI_PASSWORD,
+    6
+  );
+
+  uint32_t lastWifiAttempt = millis();
+  uint32_t lastMqttAttempt = 0;
+
+  bool wifiReported = false;
+
+  // Temporary one-shot test flags
+  bool recoveryTestStarted = false;
+  bool recoveryWifiReported = false;
+  bool recoveryMqttReported = false;
+  bool recoveryTestCompleted = false;
+
+  serialLog("[WIFI] Connection started");
+  serialLog("[TEST] Press GPIO18 once after MQTT connects");
+
+  while (true) {
+    uint32_t now = millis();
+
+    // -----------------------------------------------
+    // TEMPORARY TEST: INTENTIONAL DISCONNECTION
+    // -----------------------------------------------
+
+    if (wifiRecoveryTestRequested &&
+        !recoveryTestStarted &&
+        WiFi.status() == WL_CONNECTED &&
+        mqttClient.connected()) {
+
+      wifiRecoveryTestRequested = false;
+      recoveryTestStarted = true;
+
+      serialLog("[TEST] Starting Wi-Fi/MQTT recovery test");
+      serialLog("[TEST] Disconnecting MQTT and Wi-Fi intentionally");
+
+      WiFi.setAutoReconnect(false);
+
+      mqttClient.disconnect();
+
+      WiFi.disconnect(false, false);
+
+      // Keep Wi-Fi offline for approximately 10 seconds
+      // before the explicit reconnection attempt.
+      lastWifiAttempt = millis();
+      lastMqttAttempt = 0;
+
+      wifiReported = false;
+
+      serialLog("[TEST] Wi-Fi disconnect requested");
+
+      vTaskDelay(pdMS_TO_TICKS(250));
+      continue;
+    }
+
+    // -----------------------------------------------
+    // 1. WIFI CONNECTION MANAGEMENT
+    // -----------------------------------------------
+
+    if (WiFi.status() != WL_CONNECTED) {
+
+      if (mqttClient.connected()) {
+        mqttClient.disconnect();
+        serialLog("[MQTT] Disconnected: Wi-Fi unavailable");
+      }
+
+      wifiReported = false;
+
+      if (now - lastWifiAttempt >= 10000) {
+        serialLog("[WIFI] Reconnecting...");
+
+        WiFi.reconnect();
+
+        lastWifiAttempt = now;
+      }
+
+      vTaskDelay(pdMS_TO_TICKS(250));
+      continue;
+    }
+
+    // -----------------------------------------------
+    // 2. WIFI CONNECTED
+    // -----------------------------------------------
+
+    if (!wifiReported) {
+      wifiReported = true;
+
+      WiFi.setAutoReconnect(true);
+
+      serialLog("[WIFI] Connected successfully");
+
+      if (acquireSerial()) {
+        Serial.print("[WIFI] IP Address: ");
+        Serial.println(WiFi.localIP());
+
+        releaseSerial();
+      }
+
+      if (recoveryTestStarted && !recoveryWifiReported) {
+        recoveryWifiReported = true;
+        serialLog("[TEST] Wi-Fi recovery successful");
+      }
+    }
+
+    // -----------------------------------------------
+    // 3. MQTT RECONNECTION
+    // -----------------------------------------------
+
+    if (!mqttClient.connected()) {
+
+      if (lastMqttAttempt == 0 ||
+          now - lastMqttAttempt >= 5000) {
+
+        lastMqttAttempt = now;
+
+        serialLog("[MQTT] Looking up broker...");
+
+        IPAddress brokerIP;
+
+        if (WiFi.hostByName(MQTT_HOST, brokerIP)) {
+
+          if (acquireSerial()) {
+            Serial.print("[MQTT] Broker IP: ");
+            Serial.println(brokerIP);
+            releaseSerial();
+          }
+
+          serialLog("[MQTT] Connecting to broker...");
+
+          if (mqttClient.connect(clientId)) {
+
+            serialLog("[MQTT] Connected successfully");
+
+            if (acquireSerial()) {
+              Serial.print("[MQTT] Topic: ");
+              Serial.println(MQTT_TOPIC);
+              releaseSerial();
+            }
+
+            if (recoveryTestStarted && !recoveryMqttReported) {
+              recoveryMqttReported = true;
+              serialLog("[TEST] MQTT recovery successful");
+            }
+
+            if (recoveryWifiReported &&
+                recoveryMqttReported &&
+                !recoveryTestCompleted) {
+
+              recoveryTestCompleted = true;
+              serialLog("[TEST] Wi-Fi and MQTT recovery test completed");
+            }
+
+          } else {
+            int state = mqttClient.state();
+
+            const char *reason = "Unknown error";
+
+            switch (state) {
+              case -4: reason = "Connection timeout"; break;
+              case -3: reason = "Connection lost"; break;
+              case -2: reason = "TCP connection failed"; break;
+              case -1: reason = "MQTT disconnected"; break;
+              case 1:  reason = "Bad MQTT protocol"; break;
+              case 2:  reason = "Bad client ID"; break;
+              case 3:  reason = "Broker unavailable"; break;
+              case 4:  reason = "Bad credentials"; break;
+              case 5:  reason = "Not authorized"; break;
+            }
+
+            char message[140];
+
+            snprintf(
+              message,
+              sizeof(message),
+              "[MQTT] Failed: %s (state %d)",
+              reason,
+              state
+            );
+
+            serialLog(message);
+          }
+
+        } else {
+          serialLog("[MQTT] DNS lookup failed");
+        }
+      }
+
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+
+    // -----------------------------------------------
+    // 4. MQTT CONNECTED - PROCESS QUEUED READINGS
+    // -----------------------------------------------
+
+    mqttClient.loop();
+
+    SensorData sample;
+
+    if (xQueueReceive(mqttQueue, &sample, 0) == pdPASS) {
+
+      if (!sample.valid) {
+        continue;
+      }
+
+      char payload[320];
+
+      int length = snprintf(
+        payload,
+        sizeof(payload),
+
+        "{"
+        "\"sequence\":%lu,"
+        "\"uptime_ms\":%llu,"
+        "\"accel_x\":%.2f,"
+        "\"accel_y\":%.2f,"
+        "\"accel_z\":%.2f,"
+        "\"gyro_x\":%.2f,"
+        "\"gyro_y\":%.2f,"
+        "\"gyro_z\":%.2f,"
+        "\"temperature\":%.2f"
+        "}",
+
+        (unsigned long)sample.sequence,
+
+        (unsigned long long)(sample.timestampUs / 1000ULL),
+
+        accelX(sample),
+        accelY(sample),
+        accelZ(sample),
+
+        gyroX(sample),
+        gyroY(sample),
+        gyroZ(sample),
+
+        sensorTemperature(sample)
+      );
+
+      bool published = false;
+
+      if (length > 0 && length < (int)sizeof(payload)) {
+        published = mqttClient.publish(MQTT_TOPIC, payload);
+      }
+
+      if (published) {
+        incrementCounter(mqttPublished);
+
+        if (sample.sequence % 5 == 0) {
+          char message[80];
+
+          snprintf(
+            message,
+            sizeof(message),
+            "[MQTT] Published sequence: %lu",
+            (unsigned long)sample.sequence
+          );
+
+          serialLog(message);
+        }
+
+      } else {
+        // Preserve failed reading at the front of the queue.
+        if (xQueueSendToFront(mqttQueue, &sample, 0) != pdPASS) {
+          incrementCounter(mqttQueueDrops);
+        }
+
+        char message[100];
+
+        snprintf(
+          message,
+          sizeof(message),
+          "[MQTT] Publish failed. State: %d",
+          mqttClient.state()
+        );
+
+        serialLog(message);
+
+        mqttClient.disconnect();
+      }
+
+    } else {
+      vTaskDelay(pdMS_TO_TICKS(20));
+    }
+  }
+}
+
+// =====================================================
+// 23. ARDUINO SETUP
+// =====================================================
 
 void setup() {
-
   Serial.begin(115200);
 
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LOW);
 
-  // Configure button
   pinMode(BUTTON_PIN, INPUT_PULLUP);
 
   Serial.println();
-  Serial.println("================================");
-  Serial.println(" ESP32 FREERTOS SENSOR HUB");
-  Serial.println(" WEEK 2 - SYNCHRONIZATION");
-  Serial.println("================================");
+  Serial.println("========================================");
+  Serial.println(" ESP32 MULTITASKING SENSOR HUB");
+  Serial.println(" WEEK 3 - STORAGE AND CONNECTIVITY");
+  Serial.println(" TEMPORARY WIFI/MQTT RECOVERY TEST");
+  Serial.println("========================================");
 
-  // Create Serial mutex
   serialMutex = xSemaphoreCreateMutex();
-
-  // Create binary semaphore
   buttonSemaphore = xSemaphoreCreateBinary();
 
-  // Create sensor queue
-  sensorQueue = xQueueCreate(
-    1,
-    sizeof(SensorData)
-  );
-
-  // Create LED timing queue
-  ledTimingQueue = xQueueCreate(
-    1,
-    sizeof(TaskTiming)
-  );
-
-  // Check FreeRTOS objects
   if (serialMutex == NULL ||
-      buttonSemaphore == NULL ||
-      sensorQueue == NULL ||
-      ledTimingQueue == NULL) {
+      buttonSemaphore == NULL) {
 
-    Serial.println("[FATAL] FreeRTOS object creation failed");
+    Serial.println("[FATAL] Semaphore creation failed");
 
     while (true) {
       vTaskDelay(pdMS_TO_TICKS(1000));
     }
   }
 
-  Serial.println("[BOOT] Serial mutex created");
-  Serial.println("[BOOT] Binary semaphore created");
-  Serial.println("[BOOT] Queues created");
+  Serial.println("[BOOT] Mutex created");
+  Serial.println("[BOOT] Button semaphore created");
 
   // Initialize I2C
   Wire.begin(MPU_SDA, MPU_SCL);
@@ -617,26 +1068,66 @@ void setup() {
 
   Serial.println("[BOOT] I2C initialized");
 
-  // Initialize MPU6050
   mpuReady = initializeMPU6050();
 
-  if (mpuReady) {
-    Serial.println("[MPU6050] Detected at 0x68");
-  } else {
-    Serial.println("[ERROR] MPU6050 not detected");
+  Serial.println(
+    mpuReady
+      ? "[MPU6050] Detected at 0x68"
+      : "[MPU6050] Detection failed"
+  );
+
+  // Initialize LittleFS
+  littleFSReady = initializeLittleFS();
+
+  // Create queues
+  reportQueue = xQueueCreate(1, sizeof(SensorData));
+
+  ledTimingQueue = xQueueCreate(1, sizeof(TaskTiming));
+
+  mqttQueue = xQueueCreate(
+    MQTT_QUEUE_SIZE,
+    sizeof(SensorData)
+  );
+
+  if (littleFSReady) {
+    loggerQueue = xQueueCreate(
+      LOGGER_QUEUE_SIZE,
+      sizeof(SensorData)
+    );
   }
 
-  // Create Sensor Task
+  if (reportQueue == NULL ||
+      ledTimingQueue == NULL ||
+      mqttQueue == NULL ||
+      (littleFSReady && loggerQueue == NULL)) {
+
+    Serial.println("[FATAL] Queue creation failed");
+
+    while (true) {
+      vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+  }
+
+  Serial.println("[BOOT] Report queue created");
+  Serial.println("[BOOT] MQTT queue created");
+
+  if (littleFSReady) {
+    Serial.println("[BOOT] Logger queue created");
+  } else {
+    Serial.println("[WARNING] Local logging unavailable");
+  }
+
+  // Create sensor task
   BaseType_t sensorResult = xTaskCreate(
     sensorTask,
-    "SensorRead",
+    "SensorAcquisition",
     4096,
     NULL,
     SENSOR_PRIORITY,
     NULL
   );
 
-  // Create LED Task
+  // Create LED task
   BaseType_t ledResult = xTaskCreate(
     ledTask,
     "LEDHeartbeat",
@@ -646,17 +1137,17 @@ void setup() {
     NULL
   );
 
-  // Create Serial Task
-  BaseType_t serialResult = xTaskCreate(
+  // Create reporting task
+  BaseType_t reportResult = xTaskCreate(
     serialReportTask,
-    "SerialReport",
+    "SerialReporter",
     4096,
     NULL,
-    SERIAL_PRIORITY,
+    REPORT_PRIORITY,
     NULL
   );
 
-  // Create Button Task
+  // Create button task
   BaseType_t buttonResult = xTaskCreate(
     buttonEventTask,
     "ButtonEvent",
@@ -666,26 +1157,56 @@ void setup() {
     NULL
   );
 
-  Serial.println();
+  // Create logger task
+  BaseType_t loggerResult = pdFAIL;
 
-  Serial.print("[TASK] Sensor: ");
+  if (littleFSReady) {
+    loggerResult = xTaskCreate(
+      loggerTask,
+      "LittleFSLogger",
+      4096,
+      NULL,
+      LOGGER_PRIORITY,
+      NULL
+    );
+  }
+
+  // Create MQTT task
+  BaseType_t mqttResult = xTaskCreate(
+    mqttPublisherTask,
+    "MQTTPublisher",
+    6144,
+    NULL,
+    MQTT_PRIORITY,
+    NULL
+  );
+
+  // Task status
+  Serial.println();
+  Serial.println("========== TASK STATUS ==========");
+
+  Serial.print("Sensor: ");
   Serial.println(sensorResult == pdPASS ? "SUCCESS" : "FAILED");
 
-  Serial.print("[TASK] LED: ");
+  Serial.print("LED: ");
   Serial.println(ledResult == pdPASS ? "SUCCESS" : "FAILED");
 
-  Serial.print("[TASK] Serial: ");
-  Serial.println(serialResult == pdPASS ? "SUCCESS" : "FAILED");
+  Serial.print("Serial Reporter: ");
+  Serial.println(reportResult == pdPASS ? "SUCCESS" : "FAILED");
 
-  Serial.print("[TASK] Button: ");
+  Serial.print("Button Event: ");
   Serial.println(buttonResult == pdPASS ? "SUCCESS" : "FAILED");
 
-  Serial.println("[MODE] Serial mutex: ENABLED");
-  Serial.println("[MODE] Demonstration delays: DISABLED");
+  Serial.print("LittleFS Logger: ");
+  Serial.println(loggerResult == pdPASS ? "SUCCESS" : "UNAVAILABLE");
 
-  // Attach interrupt if Button Task exists
+  Serial.print("MQTT Publisher: ");
+  Serial.println(mqttResult == pdPASS ? "SUCCESS" : "FAILED");
+
+  Serial.println("=================================");
+
+  // Attach button interrupt
   if (buttonResult == pdPASS) {
-
     attachInterrupt(
       digitalPinToInterrupt(BUTTON_PIN),
       buttonISR,
@@ -693,24 +1214,19 @@ void setup() {
     );
 
     Serial.println("[BOOT] GPIO18 interrupt attached");
-
-  } else {
-
-    Serial.println("[ERROR] Button interrupt not attached");
   }
 
-  Serial.println();
-  Serial.println("[BOOT] Week 2 initialization complete");
-  Serial.println("[BOOT] Press the blue EVENT button");
-  Serial.println("================================");
+  Serial.println("[BOOT] Week 3 initialization complete");
+  Serial.println("[BOOT] WiFi and MQTT connecting...");
+  Serial.println("[BOOT] Press GPIO18 once after MQTT connects to test recovery");
+  Serial.println("=================================");
 }
 
-// ==================================================
-// 16. REQUIRED ARDUINO LOOP
-// ==================================================
+// =====================================================
+// 24. REQUIRED ARDUINO LOOP
+// =====================================================
 
 void loop() {
-
-  // Application tasks handle the project functionality
+  // All application activities run in FreeRTOS tasks.
   vTaskDelay(pdMS_TO_TICKS(1000));
 }
