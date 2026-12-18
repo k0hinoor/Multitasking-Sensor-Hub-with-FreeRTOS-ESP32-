@@ -118,19 +118,19 @@ The following results were observed during the Wokwi tests:
 
 This Serial Monitor capture shows the successful file-rotation message, 330 published MQTT messages, and zero queue overflows.
 
-![LittleFS rotation and MQTT publishing](assets/01_littlefs_rotation_and_mqtt_publishing.webp)
+![LittleFS Rotation](01_littlefs_rotation_and_mqtt_publishing.webp)
 
 ### 2. MQTT queue processing and publishing
 
 This capture shows buffered MQTT messages and subsequent published sequence numbers.
 
-![MQTT queue and publishing](assets/02_mqtt_queue_and_publishing.webp)
+![MQTT Queue](02_mqtt_queue_and_publishing.webp)
 
 ### 3. HiveMQ received messages
 
 The HiveMQ WebSocket client received the JSON telemetry shown in the example payload above. **Add a screenshot of the HiveMQ Messages panel here before final submission** so the received-data evidence is visible in the repository:
 
-`assets/03_hivemq_received_messages.png`
+![MQTT Received Messages](03_hivemq_received_messages.png)
 
 ### 4. Wi-Fi and MQTT reconnection
 
@@ -145,7 +145,7 @@ The deliberate recovery test was confirmed in the Serial Monitor with these mess
 
 Add a screenshot of that Serial Monitor section as:
 
-`assets/04_wifi_mqtt_reconnection.png`
+![Wi-Fi and MQTT Reconnection](04_wifi_mqtt_reconnection.png)
 
 ## Project files
 
