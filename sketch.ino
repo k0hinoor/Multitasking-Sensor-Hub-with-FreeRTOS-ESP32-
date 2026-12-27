@@ -1,10 +1,11 @@
-
 #include <Arduino.h>
 #include <Wire.h>
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <LittleFS.h>
 #include <esp_timer.h>
+#include "esp_task_wdt.h"
+#include "esp_err.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -63,8 +64,20 @@
 #define REPORT_PRIORITY   2
 #define LED_PRIORITY      1
 
-#define LOGGER_QUEUE_SIZE  32
-#define MQTT_QUEUE_SIZE    128
+#define LOGGER_QUEUE_SIZE 32
+#define MQTT_QUEUE_SIZE   128
+
+// Optimized stack allocations (bytes)
+#define SENSOR_STACK_SIZE  2560
+#define LED_STACK_SIZE     2560
+#define REPORT_STACK_SIZE  2560
+#define BUTTON_STACK_SIZE  2560
+#define LOGGER_STACK_SIZE  4096
+#define MQTT_STACK_SIZE    4608
+
+// Week 4 watchdog configuration
+#define WDT_TIMEOUT_MS     15000
+#define WDT_EXPECTED_TASKS 6
 
 // =====================================================
 // 5. DATA STRUCTURES
@@ -74,15 +87,9 @@ struct SensorData {
   bool valid;
   uint32_t sequence;
 
-  int16_t ax;
-  int16_t ay;
-  int16_t az;
-
+  int16_t ax, ay, az;
   int16_t temperature;
-
-  int16_t gx;
-  int16_t gy;
-  int16_t gz;
+  int16_t gx, gy, gz;
 
   uint64_t timestampUs;
   uint64_t periodUs;
@@ -105,6 +112,14 @@ QueueHandle_t ledTimingQueue = NULL;
 SemaphoreHandle_t serialMutex = NULL;
 SemaphoreHandle_t buttonSemaphore = NULL;
 
+// Task handles for stack monitoring
+TaskHandle_t sensorTaskHandle = NULL;
+TaskHandle_t ledTaskHandle = NULL;
+TaskHandle_t reportTaskHandle = NULL;
+TaskHandle_t buttonTaskHandle = NULL;
+TaskHandle_t loggerTaskHandle = NULL;
+TaskHandle_t mqttTaskHandle = NULL;
+
 WiFiClient networkClient;
 PubSubClient mqttClient(networkClient);
 
@@ -120,9 +135,12 @@ uint32_t loggerQueueDrops = 0;
 uint32_t sensorErrors = 0;
 uint32_t mqttPublished = 0;
 uint32_t loggerErrors = 0;
+uint32_t wdtSubscribedCount = 0;
 
-// TEMPORARY WIFI RECOVERY TEST FLAG
-volatile bool wifiRecoveryTestRequested = false;
+bool taskWdtReady = false;
+
+// Set by ButtonEventTask and checked by SensorTask.
+volatile bool sensorHangRequested = false;
 
 // =====================================================
 // 7. STATISTICS FUNCTIONS
@@ -164,14 +182,162 @@ void serialLog(const char *message) {
 }
 
 // =====================================================
-// 9. BUTTON INTERRUPT
+// 9. TASK WATCHDOG
+// =====================================================
+
+bool initializeTaskWatchdog() {
+  esp_task_wdt_config_t config = {};
+
+  config.timeout_ms = WDT_TIMEOUT_MS;
+  config.idle_core_mask = (1U << 0) | (1U << 1);
+  config.trigger_panic = true;
+
+  esp_err_t result = esp_task_wdt_init(&config);
+
+  if (result == ESP_ERR_INVALID_STATE) {
+    Serial.println("[WDT] Already initialized; reconfiguring...");
+    result = esp_task_wdt_reconfigure(&config);
+  }
+
+  if (result != ESP_OK) {
+    Serial.print("[WDT] Initialization failed: ");
+    Serial.println(esp_err_to_name(result));
+    return false;
+  }
+
+  taskWdtReady = true;
+
+  Serial.print("[WDT] Initialized. Timeout: ");
+  Serial.print(WDT_TIMEOUT_MS);
+  Serial.println(" ms; panic reset enabled");
+
+  return true;
+}
+
+bool registerCurrentTaskWithWatchdog(const char *taskName) {
+  if (!taskWdtReady) {
+    return false;
+  }
+
+  esp_err_t result = esp_task_wdt_add(NULL);
+
+  if (result == ESP_OK) {
+    incrementCounter(wdtSubscribedCount);
+
+    char message[100];
+
+    snprintf(
+      message,
+      sizeof(message),
+      "[WDT] Subscribed: %s",
+      taskName
+    );
+
+    serialLog(message);
+    return true;
+  }
+
+  char message[120];
+
+  snprintf(
+    message,
+    sizeof(message),
+    "[WDT] Subscribe failed for %s: %s",
+    taskName,
+    esp_err_to_name(result)
+  );
+
+  serialLog(message);
+  return false;
+}
+
+void feedTaskWatchdog(bool subscribed) {
+  if (subscribed) {
+    esp_task_wdt_reset();
+  }
+}
+
+// =====================================================
+// 10. STACK HIGH-WATER-MARK MONITORING
+// =====================================================
+
+void printTaskStackUsage(
+  const char *taskName,
+  TaskHandle_t taskHandle,
+  uint32_t allocatedBytes
+) {
+  Serial.print("[STACK] ");
+  Serial.print(taskName);
+
+  if (taskHandle == NULL) {
+    Serial.println(" | Task handle unavailable");
+    return;
+  }
+
+  const UBaseType_t minimumFreeBytes =
+    uxTaskGetStackHighWaterMark(taskHandle);
+
+  const uint32_t peakUsedBytes =
+    allocatedBytes > (uint32_t)minimumFreeBytes
+      ? allocatedBytes - (uint32_t)minimumFreeBytes
+      : 0;
+
+  Serial.print(" | Allocated: ");
+  Serial.print(allocatedBytes);
+  Serial.print(" B | Minimum free: ");
+  Serial.print((uint32_t)minimumFreeBytes);
+  Serial.print(" B | Peak used: ");
+  Serial.print(peakUsedBytes);
+  Serial.println(" B");
+}
+
+void printAllTaskStackUsage() {
+  Serial.println("---------- STACK HIGH-WATER MARKS ----------");
+
+  printTaskStackUsage(
+    "SensorAcquisition",
+    sensorTaskHandle,
+    SENSOR_STACK_SIZE
+  );
+
+  printTaskStackUsage(
+    "LEDHeartbeat",
+    ledTaskHandle,
+    LED_STACK_SIZE
+  );
+
+  printTaskStackUsage(
+    "SerialReporter",
+    reportTaskHandle,
+    REPORT_STACK_SIZE
+  );
+
+  printTaskStackUsage(
+    "ButtonEvent",
+    buttonTaskHandle,
+    BUTTON_STACK_SIZE
+  );
+
+  printTaskStackUsage(
+    "LittleFSLogger",
+    loggerTaskHandle,
+    LOGGER_STACK_SIZE
+  );
+
+  printTaskStackUsage(
+    "MQTTPublisher",
+    mqttTaskHandle,
+    MQTT_STACK_SIZE
+  );
+
+  Serial.println("--------------------------------------------");
+}
+
+// =====================================================
+// 11. BUTTON INTERRUPT
 // =====================================================
 
 void IRAM_ATTR buttonISR() {
-
-  // Temporary recovery test trigger
-  wifiRecoveryTestRequested = true;
-
   BaseType_t higherPriorityTaskWoken = pdFALSE;
 
   xSemaphoreGiveFromISR(
@@ -185,7 +351,7 @@ void IRAM_ATTR buttonISR() {
 }
 
 // =====================================================
-// 10. MPU6050 REGISTER FUNCTIONS
+// 12. MPU6050 REGISTER FUNCTIONS
 // =====================================================
 
 bool writeRegister(uint8_t reg, uint8_t value) {
@@ -220,7 +386,7 @@ int16_t makeSignedValue(uint8_t high, uint8_t low) {
 }
 
 // =====================================================
-// 11. MPU6050 INITIALIZATION
+// 13. MPU6050 INITIALIZATION
 // =====================================================
 
 bool initializeMPU6050() {
@@ -251,7 +417,7 @@ bool initializeMPU6050() {
 }
 
 // =====================================================
-// 12. MPU6050 DATA ACQUISITION
+// 14. MPU6050 DATA ACQUISITION
 // =====================================================
 
 bool readMPU6050(SensorData *data) {
@@ -292,7 +458,7 @@ bool readMPU6050(SensorData *data) {
 }
 
 // =====================================================
-// 13. SENSOR CONVERSION
+// 15. SENSOR CONVERSION
 // =====================================================
 
 float accelX(const SensorData &s) {
@@ -324,7 +490,7 @@ float sensorTemperature(const SensorData &s) {
 }
 
 // =====================================================
-// 14. LITTLEFS INITIALIZATION
+// 16. LITTLEFS INITIALIZATION
 // =====================================================
 
 bool initializeLittleFS() {
@@ -358,7 +524,7 @@ bool initializeLittleFS() {
 }
 
 // =====================================================
-// 15. LITTLEFS FILE ROTATION
+// 17. LITTLEFS FILE ROTATION
 // =====================================================
 
 bool rotateLogFile() {
@@ -387,12 +553,11 @@ bool rotateLogFile() {
   file.close();
 
   serialLog("[LITTLEFS] Log rotated successfully");
-
   return true;
 }
 
 // =====================================================
-// 16. WRITE SENSOR DATA TO LITTLEFS
+// 18. WRITE SENSOR DATA TO LITTLEFS
 // =====================================================
 
 bool writeSensorLog(const SensorData &s) {
@@ -405,7 +570,6 @@ bool writeSensorLog(const SensorData &s) {
     "%lu,%llu,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
 
     (unsigned long)s.sequence,
-
     (unsigned long long)(s.timestampUs / 1000ULL),
 
     accelX(s),
@@ -445,25 +609,37 @@ bool writeSensorLog(const SensorData &s) {
   }
 
   size_t written = file.print(record);
-
   file.close();
 
   return written == (size_t)length;
 }
 
 // =====================================================
-// 17. TASK 1: SENSOR ACQUISITION
-// Priority: 4 | Period: 200 ms
+// 19. TASK 1: SENSOR ACQUISITION
 // =====================================================
 
 void sensorTask(void *parameter) {
   SensorData sample = {};
 
-  TickType_t lastWakeTime = xTaskGetTickCount();
+  const bool wdtSubscribed =
+    registerCurrentTaskWithWatchdog("SensorAcquisition");
 
+  TickType_t lastWakeTime = xTaskGetTickCount();
   uint64_t previousStartUs = 0;
 
   while (true) {
+
+    if (sensorHangRequested) {
+      serialLog("[TEST] Sensor task is intentionally hanging");
+      serialLog("[TEST] Sensor task will stop feeding the watchdog");
+
+      while (true) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+      }
+    }
+
+    feedTaskWatchdog(wdtSubscribed);
+
     uint64_t startUs = esp_timer_get_time();
 
     sample.timestampUs = startUs;
@@ -480,7 +656,6 @@ void sensorTask(void *parameter) {
     sample.valid = mpuReady && readMPU6050(&sample);
 
     if (sample.valid) {
-
       xQueueOverwrite(reportQueue, &sample);
 
       if (loggerQueue != NULL) {
@@ -505,20 +680,23 @@ void sensorTask(void *parameter) {
 }
 
 // =====================================================
-// 18. TASK 2: LED HEARTBEAT
-// Priority: 1 | Period: 500 ms
+// 20. TASK 2: LED HEARTBEAT
 // =====================================================
 
 void ledTask(void *parameter) {
   bool ledState = false;
 
-  TickType_t lastWakeTime = xTaskGetTickCount();
+  const bool wdtSubscribed =
+    registerCurrentTaskWithWatchdog("LEDHeartbeat");
 
+  TickType_t lastWakeTime = xTaskGetTickCount();
   uint64_t previousStartUs = 0;
 
   TaskTiming timing = {};
 
   while (true) {
+    feedTaskWatchdog(wdtSubscribed);
+
     uint64_t startUs = esp_timer_get_time();
 
     timing.timestampUs = startUs;
@@ -531,7 +709,6 @@ void ledTask(void *parameter) {
     previousStartUs = startUs;
 
     ledState = !ledState;
-
     digitalWrite(LED_PIN, ledState);
 
     xQueueOverwrite(ledTimingQueue, &timing);
@@ -544,11 +721,13 @@ void ledTask(void *parameter) {
 }
 
 // =====================================================
-// 19. TASK 3: SERIAL REPORTING
-// Priority: 2 | Period: 1000 ms
+// 21. TASK 3: SERIAL REPORTING
 // =====================================================
 
 void serialReportTask(void *parameter) {
+  const bool wdtSubscribed =
+    registerCurrentTaskWithWatchdog("SerialReporter");
+
   TickType_t lastWakeTime = xTaskGetTickCount();
 
   SensorData sample = {};
@@ -557,6 +736,8 @@ void serialReportTask(void *parameter) {
   uint64_t previousStartUs = 0;
 
   while (true) {
+    feedTaskWatchdog(wdtSubscribed);
+
     vTaskDelayUntil(
       &lastWakeTime,
       pdMS_TO_TICKS(REPORT_PERIOD_MS)
@@ -581,7 +762,7 @@ void serialReportTask(void *parameter) {
     }
 
     Serial.println();
-    Serial.println("========== WEEK 3 SENSOR REPORT ==========");
+    Serial.println("========== WEEK 4 SENSOR REPORT ==========");
 
     if (hasSensor && sample.valid) {
       Serial.print("[SENSOR] Sequence: ");
@@ -629,6 +810,11 @@ void serialReportTask(void *parameter) {
     Serial.print("[MQTT] Published messages: ");
     Serial.println(readCounter(mqttPublished));
 
+    Serial.print("[WDT] Subscribed application tasks: ");
+    Serial.print(readCounter(wdtSubscribedCount));
+    Serial.print("/");
+    Serial.println(WDT_EXPECTED_TASKS);
+
     Serial.print("[MQTT] Queue overflow count: ");
     Serial.println(readCounter(mqttQueueDrops));
 
@@ -638,6 +824,8 @@ void serialReportTask(void *parameter) {
     Serial.print("[SENSOR] Read error count: ");
     Serial.println(readCounter(sensorErrors));
 
+    printAllTaskStackUsage();
+
     Serial.println("==========================================");
 
     releaseSerial();
@@ -645,40 +833,51 @@ void serialReportTask(void *parameter) {
 }
 
 // =====================================================
-// 20. TASK 4: BUTTON EVENT
-// Priority: 3
+// 22. TASK 4: BUTTON EVENT
 // =====================================================
 
 void buttonEventTask(void *parameter) {
+  const bool wdtSubscribed =
+    registerCurrentTaskWithWatchdog("ButtonEvent");
+
   while (true) {
+    feedTaskWatchdog(wdtSubscribed);
+
     if (xSemaphoreTake(
           buttonSemaphore,
-          portMAX_DELAY) == pdTRUE) {
+          pdMS_TO_TICKS(1000)) == pdTRUE) {
 
       if (acquireSerial()) {
         Serial.println();
         Serial.println("[BUTTON] GPIO18 interrupt received");
         Serial.println("[BUTTON] Binary semaphore received");
-        Serial.println("[BUTTON] Recovery test requested");
 
         releaseSerial();
       }
+
+      sensorHangRequested = true;
+
+      serialLog("[TEST] Sensor hang requested by GPIO18");
     }
   }
 }
 
 // =====================================================
-// 21. TASK 5: LITTLEFS LOGGER
-// Priority: 2
+// 23. TASK 5: LITTLEFS LOGGER
 // =====================================================
 
 void loggerTask(void *parameter) {
   SensorData sample;
 
+  const bool wdtSubscribed =
+    registerCurrentTaskWithWatchdog("LittleFSLogger");
+
   uint32_t successfulWrites = 0;
   uint32_t lastStatusTime = millis();
 
   while (true) {
+    feedTaskWatchdog(wdtSubscribed);
+
     if (xQueueReceive(
           loggerQueue,
           &sample,
@@ -713,11 +912,13 @@ void loggerTask(void *parameter) {
 }
 
 // =====================================================
-// 22. TASK 6: MQTT PUBLISHER + RECOVERY TEST
-// Priority: 3
+// 24. TASK 6: MQTT PUBLISHER
 // =====================================================
 
 void mqttPublisherTask(void *parameter) {
+  const bool wdtSubscribed =
+    registerCurrentTaskWithWatchdog("MQTTPublisher");
+
   char clientId[48];
 
   snprintf(
@@ -750,64 +951,21 @@ void mqttPublisherTask(void *parameter) {
 
   bool wifiReported = false;
 
-  // Temporary one-shot test flags
-  bool recoveryTestStarted = false;
-  bool recoveryWifiReported = false;
-  bool recoveryMqttReported = false;
-  bool recoveryTestCompleted = false;
-
   serialLog("[WIFI] Connection started");
-  serialLog("[TEST] Press GPIO18 once after MQTT connects");
 
   while (true) {
+    feedTaskWatchdog(wdtSubscribed);
+
     uint32_t now = millis();
 
-    // -----------------------------------------------
-    // TEMPORARY TEST: INTENTIONAL DISCONNECTION
-    // -----------------------------------------------
-
-    if (wifiRecoveryTestRequested &&
-        !recoveryTestStarted &&
-        WiFi.status() == WL_CONNECTED &&
-        mqttClient.connected()) {
-
-      wifiRecoveryTestRequested = false;
-      recoveryTestStarted = true;
-
-      serialLog("[TEST] Starting Wi-Fi/MQTT recovery test");
-      serialLog("[TEST] Disconnecting MQTT and Wi-Fi intentionally");
-
-      WiFi.setAutoReconnect(false);
-
-      mqttClient.disconnect();
-
-      WiFi.disconnect(false, false);
-
-      // Keep Wi-Fi offline for approximately 10 seconds
-      // before the explicit reconnection attempt.
-      lastWifiAttempt = millis();
-      lastMqttAttempt = 0;
-
-      wifiReported = false;
-
-      serialLog("[TEST] Wi-Fi disconnect requested");
-
-      vTaskDelay(pdMS_TO_TICKS(250));
-      continue;
-    }
-
-    // -----------------------------------------------
-    // 1. WIFI CONNECTION MANAGEMENT
-    // -----------------------------------------------
-
     if (WiFi.status() != WL_CONNECTED) {
-
       if (mqttClient.connected()) {
         mqttClient.disconnect();
-        serialLog("[MQTT] Disconnected: Wi-Fi unavailable");
+        serialLog("[MQTT] Disconnected: Wi-Fi lost");
       }
 
       wifiReported = false;
+      lastMqttAttempt = 0;
 
       if (now - lastWifiAttempt >= 10000) {
         serialLog("[WIFI] Reconnecting...");
@@ -821,14 +979,8 @@ void mqttPublisherTask(void *parameter) {
       continue;
     }
 
-    // -----------------------------------------------
-    // 2. WIFI CONNECTED
-    // -----------------------------------------------
-
     if (!wifiReported) {
       wifiReported = true;
-
-      WiFi.setAutoReconnect(true);
 
       serialLog("[WIFI] Connected successfully");
 
@@ -838,19 +990,9 @@ void mqttPublisherTask(void *parameter) {
 
         releaseSerial();
       }
-
-      if (recoveryTestStarted && !recoveryWifiReported) {
-        recoveryWifiReported = true;
-        serialLog("[TEST] Wi-Fi recovery successful");
-      }
     }
 
-    // -----------------------------------------------
-    // 3. MQTT RECONNECTION
-    // -----------------------------------------------
-
     if (!mqttClient.connected()) {
-
       if (lastMqttAttempt == 0 ||
           now - lastMqttAttempt >= 5000) {
 
@@ -861,41 +1003,27 @@ void mqttPublisherTask(void *parameter) {
         IPAddress brokerIP;
 
         if (WiFi.hostByName(MQTT_HOST, brokerIP)) {
-
           if (acquireSerial()) {
             Serial.print("[MQTT] Broker IP: ");
             Serial.println(brokerIP);
+
             releaseSerial();
           }
 
           serialLog("[MQTT] Connecting to broker...");
 
           if (mqttClient.connect(clientId)) {
-
             serialLog("[MQTT] Connected successfully");
 
             if (acquireSerial()) {
               Serial.print("[MQTT] Topic: ");
               Serial.println(MQTT_TOPIC);
+
               releaseSerial();
-            }
-
-            if (recoveryTestStarted && !recoveryMqttReported) {
-              recoveryMqttReported = true;
-              serialLog("[TEST] MQTT recovery successful");
-            }
-
-            if (recoveryWifiReported &&
-                recoveryMqttReported &&
-                !recoveryTestCompleted) {
-
-              recoveryTestCompleted = true;
-              serialLog("[TEST] Wi-Fi and MQTT recovery test completed");
             }
 
           } else {
             int state = mqttClient.state();
-
             const char *reason = "Unknown error";
 
             switch (state) {
@@ -932,16 +1060,11 @@ void mqttPublisherTask(void *parameter) {
       continue;
     }
 
-    // -----------------------------------------------
-    // 4. MQTT CONNECTED - PROCESS QUEUED READINGS
-    // -----------------------------------------------
-
     mqttClient.loop();
 
     SensorData sample;
 
     if (xQueueReceive(mqttQueue, &sample, 0) == pdPASS) {
-
       if (!sample.valid) {
         continue;
       }
@@ -982,7 +1105,10 @@ void mqttPublisherTask(void *parameter) {
       bool published = false;
 
       if (length > 0 && length < (int)sizeof(payload)) {
-        published = mqttClient.publish(MQTT_TOPIC, payload);
+        published = mqttClient.publish(
+          MQTT_TOPIC,
+          payload
+        );
       }
 
       if (published) {
@@ -1002,8 +1128,11 @@ void mqttPublisherTask(void *parameter) {
         }
 
       } else {
-        // Preserve failed reading at the front of the queue.
-        if (xQueueSendToFront(mqttQueue, &sample, 0) != pdPASS) {
+        if (xQueueSendToFront(
+              mqttQueue,
+              &sample,
+              0) != pdPASS) {
+
           incrementCounter(mqttQueueDrops);
         }
 
@@ -1028,11 +1157,14 @@ void mqttPublisherTask(void *parameter) {
 }
 
 // =====================================================
-// 23. ARDUINO SETUP
+// 25. ARDUINO SETUP
 // =====================================================
 
 void setup() {
   Serial.begin(115200);
+
+  Serial.print("[SYSTEM] ESP-IDF Version: ");
+  Serial.println(ESP.getSdkVersion());
 
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LOW);
@@ -1042,10 +1174,10 @@ void setup() {
   Serial.println();
   Serial.println("========================================");
   Serial.println(" ESP32 MULTITASKING SENSOR HUB");
-  Serial.println(" WEEK 3 - STORAGE AND CONNECTIVITY");
-  Serial.println(" TEMPORARY WIFI/MQTT RECOVERY TEST");
+  Serial.println(" WEEK 4 - WATCHDOG + STACK MONITORING");
   Serial.println("========================================");
 
+  // CREATE SYNCHRONIZATION OBJECTS
   serialMutex = xSemaphoreCreateMutex();
   buttonSemaphore = xSemaphoreCreateBinary();
 
@@ -1062,7 +1194,16 @@ void setup() {
   Serial.println("[BOOT] Mutex created");
   Serial.println("[BOOT] Button semaphore created");
 
-  // Initialize I2C
+  // INITIALIZE TASK WATCHDOG
+  if (!initializeTaskWatchdog()) {
+    Serial.println("[FATAL] Watchdog initialization failed");
+
+    while (true) {
+      vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+  }
+
+  // INITIALIZE I2C
   Wire.begin(MPU_SDA, MPU_SCL);
   Wire.setClock(100000);
 
@@ -1076,13 +1217,19 @@ void setup() {
       : "[MPU6050] Detection failed"
   );
 
-  // Initialize LittleFS
+  // INITIALIZE LITTLEFS
   littleFSReady = initializeLittleFS();
 
-  // Create queues
-  reportQueue = xQueueCreate(1, sizeof(SensorData));
+  // CREATE QUEUES
+  reportQueue = xQueueCreate(
+    1,
+    sizeof(SensorData)
+  );
 
-  ledTimingQueue = xQueueCreate(1, sizeof(TaskTiming));
+  ledTimingQueue = xQueueCreate(
+    1,
+    sizeof(TaskTiming)
+  );
 
   mqttQueue = xQueueCreate(
     MQTT_QUEUE_SIZE,
@@ -1117,71 +1264,71 @@ void setup() {
     Serial.println("[WARNING] Local logging unavailable");
   }
 
-  // Create sensor task
+  // CREATE SENSOR TASK
   BaseType_t sensorResult = xTaskCreate(
     sensorTask,
     "SensorAcquisition",
-    4096,
+    SENSOR_STACK_SIZE,
     NULL,
     SENSOR_PRIORITY,
-    NULL
+    &sensorTaskHandle
   );
 
-  // Create LED task
+  // CREATE LED TASK
   BaseType_t ledResult = xTaskCreate(
     ledTask,
     "LEDHeartbeat",
-    3072,
+    LED_STACK_SIZE,
     NULL,
     LED_PRIORITY,
-    NULL
+    &ledTaskHandle
   );
 
-  // Create reporting task
+  // CREATE SERIAL REPORTING TASK
   BaseType_t reportResult = xTaskCreate(
     serialReportTask,
     "SerialReporter",
-    4096,
+    REPORT_STACK_SIZE,
     NULL,
     REPORT_PRIORITY,
-    NULL
+    &reportTaskHandle
   );
 
-  // Create button task
+  // CREATE BUTTON EVENT TASK
   BaseType_t buttonResult = xTaskCreate(
     buttonEventTask,
     "ButtonEvent",
-    3072,
+    BUTTON_STACK_SIZE,
     NULL,
     BUTTON_PRIORITY,
-    NULL
+    &buttonTaskHandle
   );
 
-  // Create logger task
+  // CREATE LOGGER TASK
   BaseType_t loggerResult = pdFAIL;
 
   if (littleFSReady) {
     loggerResult = xTaskCreate(
       loggerTask,
       "LittleFSLogger",
-      4096,
+      LOGGER_STACK_SIZE,
       NULL,
       LOGGER_PRIORITY,
-      NULL
+      &loggerTaskHandle
     );
   }
 
-  // Create MQTT task
+  // CREATE MQTT PUBLISHER TASK
   BaseType_t mqttResult = xTaskCreate(
     mqttPublisherTask,
     "MQTTPublisher",
-    6144,
+    MQTT_STACK_SIZE,
     NULL,
     MQTT_PRIORITY,
-    NULL
+    &mqttTaskHandle
   );
 
-  // Task status
+  // TASK STATUS
   Serial.println();
   Serial.println("========== TASK STATUS ==========");
 
@@ -1205,7 +1352,7 @@ void setup() {
 
   Serial.println("=================================");
 
-  // Attach button interrupt
+  // ATTACH GPIO18 INTERRUPT
   if (buttonResult == pdPASS) {
     attachInterrupt(
       digitalPinToInterrupt(BUTTON_PIN),
@@ -1216,17 +1363,16 @@ void setup() {
     Serial.println("[BOOT] GPIO18 interrupt attached");
   }
 
-  Serial.println("[BOOT] Week 3 initialization complete");
-  Serial.println("[BOOT] WiFi and MQTT connecting...");
-  Serial.println("[BOOT] Press GPIO18 once after MQTT connects to test recovery");
+  Serial.println("[BOOT] Week 4 initialization complete");
+  Serial.println("[BOOT] Stack monitoring is active");
+  Serial.println("[BOOT] Press GPIO18 ONCE only to rerun the watchdog hang test");
   Serial.println("=================================");
 }
 
 // =====================================================
-// 24. REQUIRED ARDUINO LOOP
+// 26. REQUIRED ARDUINO LOOP
 // =====================================================
 
 void loop() {
-  // All application activities run in FreeRTOS tasks.
   vTaskDelay(pdMS_TO_TICKS(1000));
 }

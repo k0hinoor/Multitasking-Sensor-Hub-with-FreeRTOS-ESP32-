@@ -1,172 +1,254 @@
-# ESP32 Multitasking Sensor Hub — Week 3
+# ESP32 Multitasking Sensor Hub
+## Week 4 – Watchdog, Stack Monitoring and Optimization
 
-**Topic:** Storage and Connectivity  
-**Platform:** ESP32 DevKit (Wokwi simulator)  
-**Framework:** Arduino with FreeRTOS
+## 1. Project Overview
 
-## Overview
+The ESP32 Multitasking Sensor Hub is a FreeRTOS-based IoT project developed using an ESP32 and MPU6050 sensor in the Wokwi simulator.
 
-This project reads motion and temperature data from an MPU6050 sensor and processes it using separate FreeRTOS tasks. Week 3 adds local CSV logging with LittleFS, MQTT telemetry publishing, Wi-Fi/MQTT reconnection, and offline message buffering.
+The system performs multiple operations simultaneously, including sensor data acquisition, MQTT communication, local data logging, LED indication and button event handling.
 
-The firmware was developed and tested in the Wokwi simulator. The sensor values shown in the evidence are the configured simulator readings.
+In Week 4, the project was extended with Task Watchdog Timer (TWDT) implementation, simulated task failure detection, automatic recovery, stack usage monitoring and stack memory optimization.
 
-## Week 3 requirements
+A one-hour continuous simulation test was also performed to evaluate system stability.
 
-| Assignment requirement | Implementation and verification |
-|---|---|
-| Log readings to LittleFS with a timestamp and rotate the file when it gets large | Sensor records are appended to `/sensor.csv` with an `uptime_ms` timestamp. The log rotates at the configured 16 KB threshold to `/sensor_old.csv`, then a new CSV file is created. The Serial Monitor confirmed ` [LITTLEFS] Log rotated successfully`. |
-| Publish readings to an MQTT broker from its own task | A dedicated `mqttPublisherTask` publishes JSON telemetry to the public HiveMQ broker. Successful connection and publishing were confirmed in the Serial Monitor. |
-| Reconnect Wi-Fi and MQTT automatically and buffer data while offline | The MQTT task monitors Wi-Fi and MQTT connection state, retries connections, and leaves sensor readings in a FreeRTOS queue while offline. A deliberate disconnection test confirmed Wi-Fi recovery, MQTT recovery, and queued readings being published after reconnection. |
-| Show the data arriving in an MQTT client | The HiveMQ WebSocket client received JSON messages on the configured telemetry topic. Example received messages are included below. |
+## 2. Project Objectives
 
-## Hardware and Wokwi connections
+- Implement the ESP32 Task Watchdog Timer.
+- Detect and recover from simulated task hangs.
+- Monitor individual task stack usage using FreeRTOS high-water marks.
+- Optimize stack allocation based on measured usage.
+- Perform a one-hour continuous stability test.
+- Monitor sensor errors, queue overflows and MQTT publishing performance.
 
-| Component | ESP32 connection |
+## 3. Hardware and Software Requirements
+
+### Hardware Components
+
+All components were simulated using Wokwi.
+
+- ESP32 DevKit V4
+- MPU6050 accelerometer and gyroscope
+- LED
+- 220Ω resistor
+- Push button
+
+### Software and Technologies
+
+- Arduino Framework
+- ESP32 / ESP-IDF
+- FreeRTOS
+- Wokwi Simulator
+- LittleFS
+- PubSubClient MQTT Library
+- HiveMQ Public MQTT Broker
+
+## 4. Hardware Connections
+
+| Component | ESP32 Pin |
 |---|---|
 | MPU6050 SDA | GPIO 21 |
 | MPU6050 SCL | GPIO 22 |
-| MPU6050 VCC | 3.3 V |
-| MPU6050 GND | GND |
-| LED (with 220 Ω series resistor) | GPIO 2 |
-| Pushbutton | GPIO 18 to GND, using `INPUT_PULLUP` |
+| LED | GPIO 2 |
+| Push Button | GPIO 18 |
+| MPU6050 I2C Address | 0x68 |
 
-The MPU6050 is detected at I²C address `0x68`.
+The MPU6050 communicates with the ESP32 through the I2C interface.
 
-## FreeRTOS task design
+The push button is connected to GPIO18 and uses an interrupt-based event detection mechanism.
 
-The firmware uses six application tasks:
+## 5. FreeRTOS System Architecture
 
-| Task | Priority | Main responsibility |
-|---|---:|---|
-| Sensor acquisition | 4 | Reads the MPU6050 every 200 ms and sends independent copies to the reporting, logging, and MQTT queues. |
-| MQTT publisher | 3 | Manages Wi-Fi/MQTT connections and publishes queued sensor readings. |
-| Button event | 3 | Waits for a binary semaphore given by the GPIO 18 interrupt and reports the event. |
-| Serial reporter | 2 | Prints the latest sensor sample and task timing information every 1,000 ms. |
-| LittleFS logger | 2 | Writes queued sensor samples to the CSV log. |
-| LED heartbeat | 1 | Toggles the LED every 500 ms. |
+The system consists of six independent FreeRTOS application tasks. Each task has a dedicated responsibility and priority.
 
-A mutex protects shared Serial output. Queues separate sensor acquisition from reporting, storage, and network publishing.
+| Task | Priority | Stack Allocation | Function |
+|---|---:|---:|---|
+| SensorAcquisition | 4 | 2560 B | Reads accelerometer, gyroscope and temperature data |
+| MQTTPublisher | 3 | 4608 B | Publishes sensor telemetry through MQTT |
+| ButtonEvent | 3 | 2560 B | Handles button events using an interrupt and semaphore |
+| LittleFSLogger | 2 | 4096 B | Stores sensor readings in LittleFS |
+| SerialReporter | 2 | 2560 B | Reports sensor data and system statistics |
+| LEDHeartbeat | 1 | 2560 B | Blinks the LED to indicate system activity |
 
-## LittleFS storage
+The tasks communicate using FreeRTOS queues and synchronization mechanisms.
 
-The active file is `/sensor.csv` and the archive is `/sensor_old.csv`. Each CSV row contains:
+## 6. Task Watchdog Timer Implementation
 
-- Sensor sequence number
-- `uptime_ms` timestamp (milliseconds since ESP32 boot)
-- Accelerometer X, Y, and Z values
-- Gyroscope X, Y, and Z values
-- Temperature
+The ESP32 Task Watchdog Timer (TWDT) is configured to monitor the execution of all six application tasks.
 
-The rotation threshold is set by `LOG_ROTATE_BYTES` to 16 KB. When the next record would exceed the threshold, the previous active log is renamed to `/sensor_old.csv` and a fresh `/sensor.csv` is created with the CSV header.
+### Watchdog Configuration
 
-**Timestamp note:** `uptime_ms` is a relative timestamp from boot, not a calendar date/time. The Wokwi simulation does not require a real-time clock for this implementation.
-
-## MQTT configuration
-
-The ESP32 publishes through:
-
-| Setting | Value |
+| Parameter | Configuration |
 |---|---|
-| Broker | `broker.hivemq.com` |
-| ESP32 transport | MQTT over TCP |
-| ESP32 port | `1883` |
+| Watchdog timeout | 15 seconds |
+| Panic on timeout | Enabled |
+| Monitored application tasks | 6 |
+| Watchdog feeding | Periodic |
+| Recovery mechanism | ESP32 restart |
+
+Each application task subscribes to the watchdog and periodically resets it during normal operation.
+
+If a task stops executing and fails to reset its watchdog timer, the watchdog detects the failure and triggers the configured panic and restart mechanism.
+
+### Simulated Task Hang Test
+
+A controlled task hang was introduced to verify watchdog functionality.
+
+The GPIO18 push button was used to trigger the test. The button event was detected through an interrupt and binary semaphore.
+
+The SensorAcquisition task was then intentionally stopped from feeding its watchdog timer.
+
+The watchdog detected the unresponsive task and triggered an automatic ESP32 restart.
+
+After reboot, the application initialized its tasks again and resumed normal sensor acquisition and MQTT communication.
+
+**Test result:** Watchdog detection and automatic restart successfully demonstrated.
+
+## 7. Stack High-Water Mark Monitoring
+
+Task stack usage was measured using the FreeRTOS function:
+
+`uxTaskGetStackHighWaterMark()`
+
+The high-water mark represents the minimum amount of unused stack space recorded since a task started.
+
+Three parameters are reported:
+
+- **Allocated Stack:** Total stack memory assigned to a task.
+- **Minimum Free Stack:** Lowest recorded unused stack memory.
+- **Peak Used Stack:** Maximum observed stack consumption, calculated by subtracting minimum free stack from allocated stack.
+
+### Final Stack Measurements
+
+| Task | Allocated | Minimum Free | Peak Used |
+|---|---:|---:|---:|
+| SensorAcquisition | 2560 B | 1084 B | 1476 B |
+| LEDHeartbeat | 2560 B | 1096 B | 1464 B |
+| SerialReporter | 2560 B | 1060 B | 1500 B |
+| ButtonEvent | 2560 B | 1136 B | 1424 B |
+| LittleFSLogger | 4096 B | 948 B | 3148 B |
+| MQTTPublisher | 4608 B | 1588 B | 3020 B |
+
+The LittleFSLogger task showed the highest stack consumption. Its allocation was retained at 4096 bytes to maintain additional stack capacity.
+
+## 8. Stack Memory Optimization
+
+Initial stack measurements were used to identify unnecessary stack allocation in the application tasks.
+
+Based on the measured usage, the stack allocations were revised while retaining additional free stack capacity.
+
+| Parameter | Original | Optimized |
+|---|---:|---:|
+| SensorAcquisition | 4096 B | 2560 B |
+| LEDHeartbeat | 3072 B | 2560 B |
+| SerialReporter | 4096 B | 2560 B |
+| ButtonEvent | 3072 B | 2560 B |
+| LittleFSLogger | 4096 B | 4096 B |
+| MQTTPublisher | 6144 B | 4608 B |
+| **Total** | **24576 B** | **18944 B** |
+
+### Optimization Results
+
+- Original allocated stack: 24,576 bytes.
+- Optimized allocated stack: 18,944 bytes.
+- Total memory saved: 5,632 bytes.
+- Reduction in allocated task stack: approximately 22.9%.
+
+The optimized configuration was tested to verify that all six tasks continued operating normally.
+
+## 9. Storage and MQTT Connectivity
+
+### LittleFS Storage
+
+LittleFS is used for local sensor data logging.
+
+The LittleFSLogger task receives sensor records through a FreeRTOS queue and stores them in a CSV file.
+
+File rotation is implemented to prevent the active log file from growing indefinitely.
+
+### MQTT Communication
+
+Sensor readings are transmitted through the HiveMQ public MQTT broker.
+
+| Parameter | Configuration |
+|---|---|
+| Broker | broker.hivemq.com |
+| Port | 1883 |
+| Protocol | MQTT |
 | Topic | `wokwi/sensorhub/week3/esp32-7f3a/telemetry` |
-| QoS | `0` |
+| Wi-Fi SSID | Wokwi-GUEST |
 
-The HiveMQ browser client connects to the same broker using its WebSocket endpoint on port `8000` (SSL disabled for this public endpoint) and subscribes to the exact topic above. The browser's WebSocket port is different from the ESP32's MQTT/TCP port.
+The MQTTPublisher task handles message transmission and connection management.
 
-### Example received MQTT payload
+The MQTT messages contain sensor sequence numbers, uptime, accelerometer values, gyroscope values and temperature.
 
-The HiveMQ client received messages in this JSON format:
+## 10. One-Hour Continuous Stability Test
 
-```json
-{
-  "sequence": 93,
-  "uptime_ms": 20063,
-  "accel_x": 0.50,
-  "accel_y": -0.25,
-  "accel_z": 0.85,
-  "gyro_x": 10.00,
-  "gyro_y": 20.00,
-  "gyro_z": 45.00,
-  "temperature": 26.00
-}
-```
+A one-hour continuous simulation test was performed using the optimized stack configuration.
 
-The values above are an example copied from a received message. Sequence numbers and uptime values change while the simulation runs.
+The objective was to evaluate long-running sensor acquisition, FreeRTOS task execution, MQTT publishing, local logging and stack stability.
 
-## Verification results
+### Observed Results
 
-The following results were observed during the Wokwi tests:
+| Parameter | Result |
+|---|---:|
+| Test duration | Approximately 1 hour |
+| Sensor sequence | Approximately 18,000 |
+| MQTT published messages | Approximately 18,000 |
+| Sensor sampling interval | 200 ms |
+| Serial reporting interval | 1000 ms |
+| LED heartbeat interval | 500 ms |
+| Watchdog subscriptions | 6/6 |
+| MQTT queue overflows | 0 |
+| Logger queue overflows | 0 |
+| Sensor read errors | 0 |
 
-- MPU6050 detected at address `0x68`.
-- Sensor acquisition ran at approximately 200 ms intervals.
-- Serial reporting ran at approximately 1,000 ms intervals.
-- LED heartbeat ran at approximately 500 ms intervals.
-- MQTT publishing exceeded 300 messages in the normal run.
-- MQTT buffer returned to zero during normal connected operation.
-- MQTT queue overflow count: `0`.
-- Logger queue overflow count: `0`.
-- Sensor read error count: `0`.
-- LittleFS rotation confirmation appeared in the Serial Monitor.
-- During the deliberate recovery test, the firmware disconnected Wi-Fi/MQTT, buffered readings, reconnected Wi-Fi, reconnected MQTT, and resumed publishing queued readings. The captured test showed the queue growing to 96 messages while disconnected and then beginning to drain after reconnection.
-- The HiveMQ WebSocket client displayed incoming JSON telemetry on the subscribed topic.
+### Storage and Stack Observations
 
-## Evidence screenshots
+- LittleFS records written: approximately 18,009.
+- LittleFS used storage in the final reported snapshot: 49,152 bytes.
+- Minimum free stack across the six tasks: 948 bytes.
+- No unexpected watchdog restart or task failure was observed in the supplied final test logs.
 
-### 1. LittleFS rotation and MQTT publishing
+Dedicated Wi-Fi and MQTT reconnection totals and free heap measurements were not collected in this test.
 
-This Serial Monitor capture shows the successful file-rotation message, 330 published MQTT messages, and zero queue overflows.
+## 11. Final Results and Conclusion
 
-![LittleFS Rotation](01_littlefs_rotation_and_mqtt_publishing.webp)
+The Week 4 implementation successfully demonstrated the use of the ESP32 Task Watchdog Timer for application task monitoring and recovery from a simulated task hang.
 
-### 2. MQTT queue processing and publishing
+FreeRTOS high-water mark measurements provided information about the stack requirements of all six application tasks. These measurements were used to optimize the total allocated task stack memory by approximately 22.9%.
 
-This capture shows buffered MQTT messages and subsequent published sequence numbers.
+The optimized configuration maintained normal operation during the one-hour continuous simulation test.
 
-![MQTT Queue](02_mqtt_queue_and_publishing.webp)
+The final observed results showed:
 
-### 3. HiveMQ received messages
+- Successful watchdog monitoring of all six application tasks.
+- Successful detection of a simulated task hang.
+- Automatic ESP32 restart and recovery.
+- Reduced task stack allocation.
+- Continuous MQTT sensor telemetry.
+- Local LittleFS data logging.
+- Zero reported sensor read errors.
+- Zero reported MQTT and logger queue overflows.
 
-The HiveMQ WebSocket client received the JSON telemetry shown in the example payload above. **Add a screenshot of the HiveMQ Messages panel here before final submission** so the received-data evidence is visible in the repository:
+This project provided practical experience with ESP32 development, FreeRTOS multitasking, task scheduling, watchdog mechanisms, memory optimization, local storage and MQTT-based IoT communication.
 
-![MQTT Received Messages](03_hivemq_received_messages.webp)
+## 12. Project Links
 
-### 4. Wi-Fi and MQTT reconnection
+- **Wokwi Simulation:** [Add your Wokwi project link]
+- **GitHub Repository:** [Add your GitHub repository link]
+- **Demo Video:** [Add your demo video link]
 
-The deliberate recovery test was confirmed in the Serial Monitor with these messages:
+## 13. Future Improvements
 
-```text
-[TEST] Wi-Fi recovery successful
-[MQTT] Connected successfully
-[TEST] MQTT recovery successful
-[TEST] Wi-Fi and MQTT recovery test completed
-```
+- Add dedicated Wi-Fi and MQTT reconnection counters.
+- Monitor free heap memory during long-running operation.
+- Implement more detailed system fault logging.
+- Add configurable sensor sampling intervals.
+- Extend testing to longer continuous operating periods.
 
-Add a screenshot of that Serial Monitor section as:
+---
 
-![Wi-Fi and MQTT Reconnection](./04_wifi_mqtt_reconnection.png)
-
-## Project files
-
-- `sketch.ino` — normal Week 3 firmware (without the temporary recovery-test trigger).
-- `libraries.txt` — PubSubClient library dependency.
-- `partitions.csv` — LittleFS-compatible partition layout used in the Wokwi project.
-- `assets/` — evidence screenshots.
-
-## Running the project in Wokwi
-
-1. Open the ESP32 project in Wokwi.
-2. Use the supplied `sketch.ino`, `libraries.txt`, and `partitions.csv`.
-3. Start the simulation and open the Serial Monitor at 115200 baud.
-4. Wait for Wi-Fi and MQTT connection messages.
-5. Open the HiveMQ WebSocket client, connect to `broker.hivemq.com:8000`, and subscribe to `wokwi/sensorhub/week3/esp32-7f3a/telemetry`.
-6. Keep the simulation running to observe sensor reports, LittleFS logging, and MQTT messages.
-
-> **Note:** The recovery-test sketch included during debugging was only used to deliberately interrupt Wi-Fi and verify recovery. The `sketch.ino` in this package is the normal firmware and does not intentionally disconnect the network when the button is pressed.
-
-## Dependency
-
-`PubSubClient@2.8.0`
-
-The Wi-Fi, Wire, LittleFS, ESP timer, and FreeRTOS functionality is provided by the ESP32 Arduino environment.
+**Project:** ESP32 Multitasking Sensor Hub  
+**Development Environment:** Wokwi Simulator  
+**Framework:** Arduino with FreeRTOS  
+**Project Phase:** Week 4 – Watchdog and Stack Optimization
