@@ -236,7 +236,7 @@ This project provided practical experience with ESP32 development, FreeRTOS mult
 
 - **Wokwi Simulation:** [Add your Wokwi project link]
 - **GitHub Repository:** [Add your GitHub repository link]
-- **Demo Video:** [Add your demo video link]
+- **Project Demonstration Video:** [Watch the Project Demonstration](https://drive.google.com/file/d/103ddRm8cC63hNUVNKwcOuo-Y2cHg2md1/view?usp=drive_link)
 
 ## 13. Future Improvements
 
